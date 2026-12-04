@@ -147,3 +147,95 @@ def test_a_failing_notification_never_raises(monkeypatch):
     monkeypatch.setitem(sys.modules, "rumps", module)
 
     RumpsNotificationSender().send(Notification(title="t", body="b"))
+
+
+def test_the_modern_backend_posts_a_real_request(monkeypatch):
+    """``UserNotificationsSender`` must actually be able to post a banner.
+
+    Without a ``send`` method the modern backend was dead code: every call
+    raised ``AttributeError`` and the adaptive sender silently fell through
+    to the ``osascript`` fallback, so the banner was never attributed to
+    this app.
+    """
+    import types
+
+    class _Content:
+        def __init__(self):
+            self.title = None
+            self.body = None
+            self.sound = None
+
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        def setTitle_(self, value):
+            self.title = value
+
+        def setBody_(self, value):
+            self.body = value
+
+        def setSound_(self, value):
+            self.sound = value
+
+    class _Request:
+        @staticmethod
+        def requestWithIdentifier_content_trigger_(identifier, content, trigger):
+            return ("request", identifier, content, trigger)
+
+    class _Center:
+        def __init__(self):
+            self.added = []
+
+        def getNotificationSettingsWithCompletionHandler_(self, handler):
+            settings = types.SimpleNamespace(
+                authorizationStatus=lambda: UserNotificationsSender.AUTHORIZED
+            )
+            handler(settings)
+
+        def addNotificationRequest_withCompletionHandler_(self, request, handler):
+            self.added.append(request)
+            handler(None)
+
+    center = _Center()
+    module = types.ModuleType("UserNotifications")
+    module.UNMutableNotificationContent = _Content
+    module.UNNotificationRequest = _Request
+    module.UNNotificationSound = types.SimpleNamespace(defaultSound=lambda: "sound")
+    module.UNUserNotificationCenter = types.SimpleNamespace(
+        currentNotificationCenter=lambda: center
+    )
+    monkeypatch.setitem(sys.modules, "UserNotifications", module)
+
+    sender = UserNotificationsSender()
+    assert sender.send(Notification(title="Quota low", body="5% left")) is True
+    assert len(center.added) == 1
+
+    kind, identifier, content, trigger = center.added[0]
+    assert kind == "request"
+    assert identifier.startswith("mmquota-")
+    assert content.title == "Quota low"
+    assert content.body == "5% left"
+
+
+def test_the_modern_backend_declines_when_not_authorised(monkeypatch):
+    """An unauthorised app must return False so the fallback takes over."""
+    import types
+
+    class _Center:
+        def getNotificationSettingsWithCompletionHandler_(self, handler):
+            settings = types.SimpleNamespace(
+                authorizationStatus=lambda: UserNotificationsSender.NOT_DETERMINED
+            )
+            handler(settings)
+
+    module = types.ModuleType("UserNotifications")
+    monkeypatch.setitem(sys.modules, "UserNotifications", module)
+
+    sender = UserNotificationsSender()
+    sender._center = lambda: _Center()
+
+    assert sender.send(Notification(title="t", body="b")) is False

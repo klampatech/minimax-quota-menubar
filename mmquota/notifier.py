@@ -132,6 +132,61 @@ class UserNotificationsSender:
             self._status = answer["status"]
         return self._status
 
+    def send(self, notification: Notification) -> bool:
+        """Post a banner through the modern Notification Center API.
+
+        Returns ``False`` when macOS will not take the request -- which
+        happens when the app is not authorised yet. The caller then falls
+        back to ``osascript`` so a banner still appears.
+        """
+        if not self.authorized:
+            # Refresh once: the status may have been decided since we last
+            # asked (the permission prompt is answered asynchronously).
+            self.authorization_status()
+        if not self.authorized:
+            return False
+
+        try:
+            from UserNotifications import (
+                UNMutableNotificationContent,
+                UNNotificationRequest,
+                UNNotificationSound,
+            )
+        except ImportError:
+            return False
+
+        try:
+            content = UNMutableNotificationContent.alloc().init()
+            content.setTitle_(notification.title)
+            content.setBody_(notification.body)
+            if notification.sound:
+                content.setSound_(UNNotificationSound.defaultSound())
+
+            self._counter += 1
+            identifier = f"mmquota-{self._counter}"
+            request = UNNotificationRequest.requestWithIdentifier_content_trigger_(
+                identifier, content, None
+            )
+        except Exception:
+            return False
+
+        delivered = {"ok": False}
+        done = threading.Event()
+
+        def _handler(error=None):
+            delivered["ok"] = error is None
+            done.set()
+
+        try:
+            self._center().addNotificationRequest_withCompletionHandler_(
+                request, _handler
+            )
+        except Exception:
+            return False
+
+        done.wait(2.0)
+        return bool(delivered["ok"])
+
     def request_authorization(self) -> None:
         """Show the system prompt asking the user to allow notifications.
 
