@@ -41,7 +41,21 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_NAME = "MiniMaxQuota"
-BUNDLE_ID = "com.klampatech.minimaxquota"
+#: The bundle identifier. Notification Center attributes a banner to this
+#: string, and macOS keeps a per-identifier notification authorisation
+#: decision. An identifier that was ever used by a broken bundle stays
+#: refused forever -- ``usernotificationsd`` answers every request with
+#: ``requestAuthorization not allowed: <bundle id>`` and no prompt ever
+#: appears. The first version of this app shipped under
+#: ``com.klampatech.minimaxquota`` while its code signature was invalid,
+#: and that identifier was burned by those experiments.
+BUNDLE_ID = "com.klampatech.minimax.quota"
+
+#: The launchd agent label. Kept separate from the bundle identifier so
+#: that the login agent keeps its name across bundle-identifier changes
+#: (and so an already-installed agent is replaced rather than duplicated).
+LAUNCH_AGENT_LABEL = "com.klampatech.minimaxquota"
+
 VERSION = "1.0.0"
 
 LAUNCHER = """#!/bin/bash
@@ -231,7 +245,7 @@ def sign(bundle: Path) -> bool:
     return True
 
 
-def write_launch_agent(bundle: Path, label: str = BUNDLE_ID) -> Path:
+def write_launch_agent(bundle: Path, label: str = LAUNCH_AGENT_LABEL) -> Path:
     """Write a launchd plist that starts the app at login."""
     agents = Path.home() / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)

@@ -98,7 +98,7 @@ def test_the_info_plist_marks_the_app_as_a_menu_bar_only_agent(tmp_path):
     )
 
     assert info["LSUIElement"] is True
-    assert info["CFBundleIdentifier"] == "com.klampatech.minimaxquota"
+    assert info["CFBundleIdentifier"] == "com.klampatech.minimax.quota"
     assert info["CFBundleExecutable"] == "MiniMaxQuota"
 
 
@@ -166,3 +166,18 @@ def test_the_built_bundle_contains_no_bytecode(tmp_path):
 
     caches = list((bundle / "Contents" / "Resources").rglob("__pycache__"))
     assert caches == [], f"bytecode directories shipped inside the bundle: {caches}"
+
+
+def test_the_bundle_id_and_the_login_agent_label_are_separate():
+    """They serve different purposes and must be able to differ.
+
+    macOS stores a per-bundle-identifier notification authorisation
+    decision, and an identifier that was used by a broken bundle stays
+    refused for good. The login agent label has no such constraint, so
+    it is kept stable while the bundle identifier can move.
+    """
+    from tools.build_app import BUNDLE_ID, LAUNCH_AGENT_LABEL
+
+    assert BUNDLE_ID != LAUNCH_AGENT_LABEL
+    assert BUNDLE_ID.startswith("com.klampatech.")
+    assert LAUNCH_AGENT_LABEL.startswith("com.klampatech.")
