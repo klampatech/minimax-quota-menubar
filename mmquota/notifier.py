@@ -426,21 +426,47 @@ def _which(program: str) -> Optional[str]:
 def default_sender() -> NotificationSender:
     """Pick the best available notification backend for this machine.
 
-    The modern ``UserNotifications`` framework is preferred because it
-    attributes the banner to this app. The ``osascript`` fallback is always
-    wired up behind it, so a banner appears even before the user has
-    granted permission.
+    The legacy ``NSUserNotification`` path (what ``rumps.notification``
+    wraps) is preferred. It needs no user permission and -- once the app
+    bundle has a valid code signature -- Notification Center actually
+    *presents* the banner and attributes it to this app:
+
+        Presenting <NotificationRecord app:"com.klampatech.mmquota">
+
+    That was the real reason no banner ever appeared: with an invalid
+    signature Notification Center dropped every alert with
+    ``dropping msg 101 app not found``.
+
+    The modern ``UserNotifications`` framework is kept as the fallback
+    because it gives the best attribution on properly authorised installs,
+    and ``osascript`` sits behind that as the last resort so a banner
+    always gets out.
     """
     fallback = MacOSNotificationSender()
 
     try:
+        import rumps  # noqa: F401
+
+        primary = RumpsNotificationSender()
+    except ImportError:
+        primary = None
+
+    try:
         import UserNotifications  # noqa: F401
 
-        primary = UserNotificationsSender()
+        modern = UserNotificationsSender()
     except ImportError:
-        return fallback
+        modern = None
 
-    return AdaptiveNotificationSender(primary, fallback)
+    if primary is not None:
+        if modern is not None:
+            return AdaptiveNotificationSender(primary, AdaptiveNotificationSender(modern, fallback))
+        return AdaptiveNotificationSender(primary, fallback)
+
+    if modern is not None:
+        return AdaptiveNotificationSender(modern, fallback)
+
+    return fallback
 
 
 class NotificationCenter:

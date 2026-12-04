@@ -421,3 +421,48 @@ def test_the_modern_request_asks_for_provisional_access():
 
     UserNotificationsSender().request_authorization()
     assert calls["options"] == 4 | 2 | 64
+
+
+def test_the_legacy_backend_is_preferred_when_rumps_is_available(monkeypatch):
+    """The legacy path presents banners without needing any permission.
+
+    Once the bundle has a valid code signature Notification Center
+    presents the banner and attributes it to this app, which is exactly
+    what we want -- and it needs no prompt and no user action.
+    """
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "rumps", types.ModuleType("rumps"))
+    monkeypatch.setitem(sys.modules, "UserNotifications", types.ModuleType("UserNotifications"))
+
+    from mmquota.notifier import default_sender
+
+    sender = default_sender()
+    assert type(sender.primary).__name__ == "RumpsNotificationSender"
+
+
+def test_the_modern_backend_is_the_fallback_when_rumps_is_missing(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.delitem(sys.modules, "rumps", raising=False)
+    monkeypatch.setitem(sys.modules, "UserNotifications", types.ModuleType("UserNotifications"))
+
+    from mmquota.notifier import default_sender
+
+    sender = default_sender()
+    assert type(sender.primary).__name__ == "UserNotificationsSender"
+
+
+def test_osascript_is_the_last_resort(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.delitem(sys.modules, "rumps", raising=False)
+    monkeypatch.delitem(sys.modules, "UserNotifications", raising=False)
+
+    from mmquota.notifier import default_sender
+
+    sender = default_sender()
+    assert type(sender).__name__ == "MacOSNotificationSender"
