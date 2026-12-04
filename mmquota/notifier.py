@@ -137,6 +137,17 @@ class UserNotificationsSender:
         self.authorization_status()
         return self.authorized
 
+    def is_provisional(self) -> bool:
+        """True when macOS granted access only provisionally.
+
+        Provisionally authorised apps may post notifications, but macOS
+        delivers them *quietly* -- no banner, no sound. A quota alert the
+        user never sees is useless, so the caller pairs these with the
+        visible fallback until the user grants full authorisation.
+        """
+        self.authorization_status()
+        return self._status == self.PROVISIONAL
+
     def send(self, notification: Notification) -> bool:
         """Post a banner through the modern Notification Center API.
 
@@ -211,9 +222,16 @@ class UserNotificationsSender:
         # ``UNAuthorizationOption`` raises ImportError, which used to be
         # swallowed here -- so the permission request never happened at all
         # and the app stayed unauthorised forever.
+        #
+        # ``Provisional`` is the important one: macOS grants it silently,
+        # with no prompt and no user action. Without it the app is stuck
+        # until somebody notices the prompt and clicks "Allow", and a
+        # bundle identifier whose prompt was ever dismissed is refused
+        # outright ("requestAuthorization not allowed").
         options = (
             getattr(UN, "UNAuthorizationOptionAlert", 0)
             | getattr(UN, "UNAuthorizationOptionSound", 0)
+            | getattr(UN, "UNAuthorizationOptionProvisional", 0)
         )
         if not options:
             return
@@ -329,15 +347,39 @@ class AdaptiveNotificationSender:
         self.fallback = fallback
 
     def send(self, notification: Notification) -> bool:
+        """Deliver through the primary backend, and through the fallback too
+        when the primary only has provisional access.
+
+        A provisionally authorised app may post notifications, but macOS
+        delivers them *quietly*: no banner, no sound. A quota alert the
+        user never sees is no alert at all, so in that case the visible
+        fallback is used as well. The two notifications are attributed
+        differently -- one to this app, one to the fallback -- but both
+        reach Notification Center and only the fallback actually pops up.
+
+        Once the user grants full authorisation the primary delivers a real
+        banner itself and the fallback is skipped.
+        """
+        delivered = False
         try:
-            if self.primary.send(notification):
-                return True
+            delivered = bool(self.primary.send(notification))
+        except Exception:
+            delivered = False
+
+        try:
+            provisional = self.is_provisional()
+        except Exception:
+            provisional = False
+
+        if delivered and not provisional:
+            return True
+
+        try:
+            if self.fallback.send(notification):
+                delivered = True
         except Exception:
             pass
-        try:
-            return bool(self.fallback.send(notification))
-        except Exception:
-            return False
+        return delivered
 
     def request_authorization(self) -> None:
         """Ask the primary backend for permission.
@@ -359,6 +401,16 @@ class AdaptiveNotificationSender:
         check = getattr(self.primary, "is_authorized", None)
         if check is None:
             return True
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
+    def is_provisional(self) -> bool:
+        """True when the primary backend only has provisional access."""
+        check = getattr(self.primary, "is_provisional", None)
+        if check is None:
+            return False
         try:
             return bool(check())
         except Exception:

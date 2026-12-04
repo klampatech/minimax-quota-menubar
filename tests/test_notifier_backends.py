@@ -335,3 +335,89 @@ def test_the_osascript_fallback_always_counts_as_allowed():
     from mmquota.notifier import MacOSNotificationSender
 
     assert MacOSNotificationSender().is_authorized() is True
+
+
+def test_a_provisional_primary_also_uses_the_visible_fallback():
+    """Provisional notifications are delivered quietly -- no banner.
+
+    So the visible fallback has to fire too, otherwise a quota alert
+    never reaches the user.
+    """
+    from mmquota.notifier import AdaptiveNotificationSender, Notification
+
+    sent = []
+
+    class _Provisional:
+        def is_authorized(self):
+            return True
+
+        def is_provisional(self):
+            return True
+
+        def send(self, notification):
+            sent.append("primary")
+            return True
+
+    class _Fallback:
+        def send(self, notification):
+            sent.append("fallback")
+            return True
+
+    sender = AdaptiveNotificationSender(_Provisional(), _Fallback())
+    assert sender.send(Notification(title="t", body="b")) is True
+    assert sent == ["primary", "fallback"]
+
+
+def test_a_fully_authorised_primary_does_not_use_the_fallback():
+    """Otherwise every alert would show up twice."""
+    from mmquota.notifier import AdaptiveNotificationSender, Notification
+
+    sent = []
+
+    class _Authorized:
+        def is_authorized(self):
+            return True
+
+        def is_provisional(self):
+            return False
+
+        def send(self, notification):
+            sent.append("primary")
+            return True
+
+    class _Fallback:
+        def send(self, notification):
+            sent.append("fallback")
+            return True
+
+    sender = AdaptiveNotificationSender(_Authorized(), _Fallback())
+    assert sender.send(Notification(title="t", body="b")) is True
+    assert sent == ["primary"]
+
+
+def test_the_modern_request_asks_for_provisional_access():
+    """Provisional access is granted silently, with no prompt to click.
+
+    Without it the app waits for a prompt that may never be answered.
+    """
+    import types
+
+    calls = {}
+
+    class _Center:
+        def requestAuthorizationWithOptions_completionHandler_(self, options, handler):
+            calls["options"] = options
+
+    fake = types.ModuleType("UserNotifications")
+    fake.UNAuthorizationOptionAlert = 4
+    fake.UNAuthorizationOptionSound = 2
+    fake.UNAuthorizationOptionProvisional = 64
+    fake.UNUserNotificationCenter = types.SimpleNamespace(
+        currentNotificationCenter=lambda: _Center()
+    )
+    import sys
+
+    sys.modules["UserNotifications"] = fake
+
+    UserNotificationsSender().request_authorization()
+    assert calls["options"] == 4 | 2 | 64

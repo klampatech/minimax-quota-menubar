@@ -98,7 +98,7 @@ def test_the_info_plist_marks_the_app_as_a_menu_bar_only_agent(tmp_path):
     )
 
     assert info["LSUIElement"] is True
-    assert info["CFBundleIdentifier"] == "com.klampatech.minimax.quota"
+    assert info["CFBundleIdentifier"] == "com.klampatech.mmquota"
     assert info["CFBundleExecutable"] == "MiniMaxQuota"
 
 

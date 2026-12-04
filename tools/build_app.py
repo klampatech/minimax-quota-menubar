@@ -49,7 +49,7 @@ APP_NAME = "MiniMaxQuota"
 #: appears. The first version of this app shipped under
 #: ``com.klampatech.minimaxquota`` while its code signature was invalid,
 #: and that identifier was burned by those experiments.
-BUNDLE_ID = "com.klampatech.minimax.quota"
+BUNDLE_ID = "com.klampatech.mmquota"
 
 #: The launchd agent label. Kept separate from the bundle identifier so
 #: that the login agent keeps its name across bundle-identifier changes
