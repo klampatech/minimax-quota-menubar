@@ -17,6 +17,12 @@ notifications:
 So the interpreter, its dylib, the standard library and the dependencies are
 copied in as regular files, and the result is ad-hoc signed.
 
+The bundle must also stay **unchanged** after it is signed: macOS verifies
+every sealed resource on launch, so a single file that appears or changes
+inside the bundle makes the signature fail ("a sealed resource is missing or
+invalid") and the alerts stop again. Python writing ``__pycache__`` into the
+bundle is exactly that, so the launcher sets ``PYTHONDONTWRITEBYTECODE=1``.
+
 Usage::
 
     python3 tools/build_app.py [--output-dir ~/Applications]
@@ -52,6 +58,13 @@ CONTENTS="$(cd "$HERE/.." && pwd)"
 export PYTHONHOME="$CONTENTS"
 export PYTHONPATH="$CONTENTS/Resources:$CONTENTS/Resources/site-packages${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
+
+# Never write .pyc files into the bundle. Anything that changes inside a
+# signed bundle breaks its seal ("a sealed resource is missing or invalid")
+# and macOS then stops trusting the bundle -- which is how the alerts
+# disappear again.
+export PYTHONDONTWRITEBYTECODE=1
+
 exec "$HERE/py" -m mmquota.app "$@"
 """
 
@@ -172,7 +185,11 @@ def build(
         _copy_tree(Path(site_packages), resources_dir / "site-packages")
 
     _copy_tree(REPO_ROOT / "mmquota", resources_dir / "mmquota")
-    for cache in (resources_dir / "mmquota").rglob("__pycache__"):
+
+    # Stale bytecode would be a mismatch with the sources it was compiled
+    # from, and writing fresh bytecode into the bundle would break the
+    # signature. Ship without any.
+    for cache in resources_dir.rglob("__pycache__"):
         shutil.rmtree(cache, ignore_errors=True)
 
     launcher = macos_dir / APP_NAME

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import plistlib
 import stat
 import sys
@@ -137,3 +139,30 @@ def test_the_bundle_is_signed_so_notifications_are_delivered(tmp_path, monkeypat
 
     assert build_app.sign(tmp_path / "MiniMaxQuota.app") is True
     assert any("codesign" in " ".join(cmd) for cmd in calls)
+
+
+def test_the_launcher_never_writes_bytecode_into_the_bundle():
+    """A changing file inside a signed bundle breaks its seal.
+
+    macOS verifies every sealed resource on launch, so the ``__pycache__``
+    that Python writes into the bundle would make the signature fail and
+    the alerts would stop again.
+    """
+    from tools.build_app import LAUNCHER
+
+    assert "PYTHONDONTWRITEBYTECODE=1" in LAUNCHER
+
+
+def test_the_built_bundle_contains_no_bytecode(tmp_path):
+    """Nothing that changes after signing may ship inside the bundle."""
+    import tools.build_app as builder
+
+    bundle = builder.build(
+        tmp_path,
+        sys.executable,
+        include_stdlib=False,
+        include_site_packages=False,
+    )
+
+    caches = list((bundle / "Contents" / "Resources").rglob("__pycache__"))
+    assert caches == [], f"bytecode directories shipped inside the bundle: {caches}"
