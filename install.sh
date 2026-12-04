@@ -217,6 +217,22 @@ if [[ ! -e "$BUNDLE/Contents/MacOS/py" ]]; then
     die "The bundle has no interpreter: $BUNDLE/Contents/MacOS/py"
 fi
 
+# The interpreter must be a regular file, not a symlink out of the bundle.
+# A bundle containing an escaping symlink cannot be sealed, and macOS then
+# drops every notification ("app not found").
+if [[ -L "$BUNDLE/Contents/MacOS/py" ]]; then
+    die "The bundle interpreter is a symlink -- the signature cannot verify"
+    die "and Notification Center would drop every alert."
+fi
+
+# The signature has to verify. An unsigned bundle is not registered with
+# Notification Center, so no banner ever appears.
+if ! codesign --verify --deep --strict "$BUNDLE" 2>/dev/null; then
+    warn "The bundle signature does not verify."
+    warn "Notification Center will drop every alert until this is fixed."
+    warn "Fix: codesign --force --deep --sign - '$BUNDLE'"
+fi
+
 # The interpreter must live inside the bundle, otherwise Notification Center
 # cannot attribute alerts to the app and they are silently dropped.
 BUNDLE_PY="$("$BUNDLE/Contents/MacOS/py" -c 'import sys; print(sys.executable)' 2>/dev/null || true)"

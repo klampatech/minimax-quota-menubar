@@ -3,11 +3,19 @@
 Wraps the app in a real ``.app`` bundle so it can be double-clicked from
 Finder and registered as a login item (via ``launchd``).
 
-The bundle has to own the running interpreter, not merely sit next to it:
-Notification Center attributes an alert to the bundle that owns the process,
-so an interpreter launched from outside the bundle produces unattributed
-notifications. To keep the bundle identity the interpreter is symlinked into
-``Contents/MacOS`` as ``py`` and launched from there.
+The bundle has to be **self-contained and signature-valid**. Both matter for
+notifications:
+
+* Notification Center attributes an alert to the bundle that owns the running
+  process, so the interpreter has to live inside the bundle.
+* macOS only registers a bundle whose code signature verifies. A bundle
+  containing a symlink that points outside itself cannot be sealed --
+  ``codesign`` reports ``invalid destination for symbolic link in bundle`` --
+  and Notification Center then silently drops every alert with
+  ``dropping msg 101 app not found``.
+
+So the interpreter, its dylib, the standard library and the dependencies are
+copied in as regular files, and the result is ad-hoc signed.
 
 Usage::
 
@@ -30,36 +38,36 @@ APP_NAME = "MiniMaxQuota"
 BUNDLE_ID = "com.klampatech.minimaxquota"
 VERSION = "1.0.0"
 
-
 LAUNCHER = """#!/bin/bash
 # MiniMax Quota menu bar app launcher.
 #
-# interpreter: __PYTHON__
-#
-# `py` is a symlink to that interpreter, living inside this bundle. It is
-# launched from here on purpose: Notification Center attributes alerts to
-# the bundle that owns the running process, and an interpreter started from
-# outside the bundle loses that identity.
+# The interpreter lives inside this bundle as a regular file so that the
+# bundle keeps a valid code signature. macOS only registers a signed bundle
+# with Notification Center; an unsigned or broken bundle silently drops
+# every alert.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RESOURCES="$(cd "$HERE/../Resources" && pwd)"
-export PYTHONPATH="$RESOURCES__SITE_PACKAGES__${PYTHONPATH:+:$PYTHONPATH}"
-
+CONTENTS="$(cd "$HERE/.." && pwd)"
+export PYTHONHOME="$CONTENTS"
+export PYTHONPATH="$CONTENTS/Resources:$CONTENTS/Resources/site-packages${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 exec "$HERE/py" -m mmquota.app "$@"
 """
 
 
-def _site_packages(python: str) -> str:
-    """Return the site-packages directory of ``python``, or "" if unknown."""
-    code = "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+def _run(cmd: list[str]) -> tuple[int, str]:
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return result.returncode, (result.stdout + result.stderr).strip()
+
+
+def _query(python: str, code: str) -> str:
     try:
         result = subprocess.run(
-            [python, "-c", code],
-            capture_output=True,
-            text=True,
-            timeout=30,
+            [python, "-c", code], capture_output=True, text=True, timeout=30
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -68,12 +76,70 @@ def _site_packages(python: str) -> str:
     return result.stdout.strip()
 
 
-def build(output_dir: Path, python: str) -> Path:
+def _site_packages(python: str) -> str:
+    """Return the site-packages directory of ``python``, or "" if unknown."""
+    return _query(python, "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+
+
+def _python_prefix(python: str) -> Path:
+    """Return the installation prefix of ``python`` (where ``lib`` lives).
+
+    For a virtualenv this is the *base* interpreter's prefix, which is where
+    ``libpython3.12.dylib`` and the standard library really are.
+    """
+    base = _query(python, "import sys; print(sys.base_prefix)")
+    if base:
+        return Path(base)
+    return Path(python).resolve().parent.parent
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy ``src`` into ``dst`` keeping the bundle signature-safe.
+
+    A symlink that stays inside the tree is recreated as a symlink (macOS
+    framework bundles rely on them). A symlink that points outside is
+    replaced by a copy of its target, because a bundle may not contain a
+    link that escapes it -- codesign refuses to seal such a bundle.
+    """
+    dst.mkdir(parents=True, exist_ok=True)
+    src_root = src.resolve()
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_symlink():
+            resolved = item.resolve()
+            try:
+                resolved.relative_to(src_root)
+            except ValueError:
+                if resolved.is_dir():
+                    _copy_tree(resolved, target)
+                elif resolved.exists():
+                    shutil.copy2(resolved, target)
+                continue
+            target.symlink_to(os.readlink(item))
+        elif item.is_dir():
+            _copy_tree(item, target)
+        else:
+            shutil.copy2(item, target)
+
+
+def build(
+    output_dir: Path,
+    python: str,
+    *,
+    include_stdlib: bool = True,
+    include_site_packages: bool = True,
+) -> Path:
+    """Build the bundle.
+
+    ``include_stdlib`` / ``include_site_packages`` exist so the test suite
+    can build a bundle quickly without copying a whole Python runtime.
+    """
     bundle = output_dir / f"{APP_NAME}.app"
     if bundle.exists():
         shutil.rmtree(bundle)
     macos_dir = bundle / "Contents" / "MacOS"
     resources_dir = bundle / "Contents" / "Resources"
+    lib_dir = bundle / "Contents" / "lib"
     macos_dir.mkdir(parents=True)
     resources_dir.mkdir(parents=True)
 
@@ -81,25 +147,37 @@ def build(output_dir: Path, python: str) -> Path:
     # want to keep the venv, not the base interpreter behind it.
     python = os.path.abspath(os.path.expanduser(python))
 
-    # The interpreter lives inside the bundle so the app keeps its identity.
-    (macos_dir / "py").symlink_to(python)
+    # 1. The interpreter itself, as a regular file. A symlink here breaks
+    #    the bundle signature and Notification Center then drops every
+    #    alert with "app not found".
+    shutil.copy2(python, macos_dir / "py")
+    (macos_dir / "py").chmod(0o755)
 
+    prefix = _python_prefix(python)
+
+    # 2. The shared library it links against (@executable_path/../lib).
+    dylib = prefix / "lib" / "libpython3.12.dylib"
+    if include_stdlib and dylib.exists():
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dylib, lib_dir / dylib.name)
+
+    # 3. The standard library, so PYTHONHOME=<bundle>/Contents resolves.
+    stdlib = prefix / "lib" / "python3.12"
+    if include_stdlib and stdlib.is_dir():
+        _copy_tree(stdlib, lib_dir / "python3.12")
+
+    # 4. The dependencies (rumps + pyobjc) and the app package.
     site_packages = _site_packages(python)
-    launcher = macos_dir / APP_NAME
-    launcher.write_text(
-        LAUNCHER
-        .replace("__PYTHON__", python)
-        .replace("__SITE_PACKAGES__", f":{site_packages}" if site_packages else "")
-    )
-    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    if include_site_packages and site_packages and Path(site_packages).is_dir():
+        _copy_tree(Path(site_packages), resources_dir / "site-packages")
 
-    # Copy the package next to the launcher so the app is self-contained.
-    package_dst = resources_dir / "mmquota"
-    shutil.copytree(
-        REPO_ROOT / "mmquota",
-        package_dst,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
+    _copy_tree(REPO_ROOT / "mmquota", resources_dir / "mmquota")
+    for cache in (resources_dir / "mmquota").rglob("__pycache__"):
+        shutil.rmtree(cache, ignore_errors=True)
+
+    launcher = macos_dir / APP_NAME
+    launcher.write_text(LAUNCHER)
+    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
     info = {
         "CFBundleName": APP_NAME,
@@ -117,6 +195,23 @@ def build(output_dir: Path, python: str) -> Path:
         plistlib.dump(info, handle)
 
     return bundle
+
+
+def sign(bundle: Path) -> bool:
+    """Ad-hoc sign the bundle and verify the signature.
+
+    Notification Center only registers a bundle whose signature verifies.
+    A broken signature is silently ignored, so this step is not optional.
+    """
+    code, out = _run(["codesign", "--force", "--deep", "--sign", "-", str(bundle)])
+    if code != 0:
+        print(f"warning: codesign failed: {out}", file=sys.stderr)
+        return False
+    code, out = _run(["codesign", "--verify", "--deep", "--strict", str(bundle)])
+    if code != 0:
+        print(f"warning: signature does not verify: {out}", file=sys.stderr)
+        return False
+    return True
 
 
 def write_launch_agent(bundle: Path, label: str = BUNDLE_ID) -> Path:
@@ -153,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also write a launchd agent so it starts at login",
     )
+    parser.add_argument(
+        "--no-sign",
+        action="store_true",
+        help="skip the ad-hoc code signature (not recommended)",
+    )
     args = parser.parse_args(argv)
 
     output_dir = Path(args.output_dir).expanduser()
@@ -160,6 +260,16 @@ def main(argv: list[str] | None = None) -> int:
 
     bundle = build(output_dir, args.python)
     print(f"built {bundle}")
+
+    if not args.no_sign and sys.platform == "darwin":
+        if sign(bundle):
+            print("signed (ad-hoc) and verified")
+        else:
+            print(
+                "warning: the bundle signature is broken -- Notification Center "
+                "will drop every alert until this is fixed",
+                file=sys.stderr,
+            )
 
     if args.launch_agent:
         plist_path = write_launch_agent(bundle)

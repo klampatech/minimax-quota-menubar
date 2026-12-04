@@ -1,10 +1,17 @@
 """Choosing a notification backend.
 
-The rumps backend has to win on macOS: Apple's ``NSUserNotificationCenter``
-is the modern API, but it is the only one that actually delivers on
-macOS 26.2 — wait, the other way round. The rumps backend
-(``NSUserNotification``) is the one that delivers on macOS 26.2, where the
-modern framework fails with ``UNErrorDomain Code=1``.
+Measured on a real MacBook (macOS 26.2, arm64):
+
+* The modern ``UserNotifications`` framework delivers banners attributed to
+  this app -- but only once the user has granted permission. Until then
+  every call fails with ``UNErrorDomain Code=1``.
+* The legacy ``NSUserNotification`` API that ``rumps`` wraps writes a record
+  into Notification Center's database and Notification Center then drops the
+  banner (``dropping msg 101 app not found``). It never shows anything, so
+  it is deliberately not part of the default chain.
+* ``osascript -e 'display notification ...'`` **is** presented
+  (``Presenting ... as alert``), attributed to Script Editor. It is the
+  fallback that guarantees something appears on screen.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ from __future__ import annotations
 import sys
 
 from mmquota.notifier import (
+    AdaptiveNotificationSender,
     MacOSNotificationSender,
     Notification,
     RumpsNotificationSender,
@@ -25,24 +33,105 @@ def _hide(monkeypatch, name):
     monkeypatch.setitem(sys.modules, name, None)
 
 
-def test_rumps_is_preferred_over_the_modern_framework(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rumps", object())
-
-    assert isinstance(default_sender(), RumpsNotificationSender)
-
-
-def test_the_modern_framework_is_used_when_rumps_is_missing(monkeypatch):
-    _hide(monkeypatch, "rumps")
+def test_the_modern_framework_is_preferred_when_it_is_available(monkeypatch):
     monkeypatch.setitem(sys.modules, "UserNotifications", object())
 
-    assert isinstance(default_sender(), UserNotificationsSender)
+    sender = default_sender()
+
+    assert isinstance(sender, AdaptiveNotificationSender)
+    assert isinstance(sender.primary, UserNotificationsSender)
+    assert isinstance(sender.fallback, MacOSNotificationSender)
 
 
-def test_the_fallback_is_used_when_nothing_is_available(monkeypatch):
-    _hide(monkeypatch, "rumps")
+def test_the_osascript_fallback_is_used_when_the_modern_framework_is_missing(
+    monkeypatch,
+):
     _hide(monkeypatch, "UserNotifications")
 
     assert isinstance(default_sender(), MacOSNotificationSender)
+
+
+def test_the_deprecated_rumps_backend_is_not_in_the_default_chain(monkeypatch):
+    """``NSUserNotification`` records are dropped by Notification Center.
+
+    It can only produce a database row, never a banner, so it must not be
+    part of the delivery chain.
+    """
+    monkeypatch.setitem(sys.modules, "UserNotifications", object())
+
+    sender = default_sender()
+
+    assert not isinstance(sender.primary, RumpsNotificationSender)
+    assert not isinstance(sender.fallback, RumpsNotificationSender)
+
+
+def test_the_fallback_delivers_when_the_modern_framework_declines():
+    """An unauthorised app must still put a banner on screen."""
+
+    class _Declining:
+        def send(self, notification):
+            return False
+
+    class _Accepting:
+        def send(self, notification):
+            return True
+
+    sender = AdaptiveNotificationSender(_Declining(), _Accepting())
+
+    assert sender.send(Notification(title="t", body="b")) is True
+
+
+def test_the_fallback_is_tried_when_the_primary_raises():
+    class _Exploding:
+        def send(self, notification):
+            raise RuntimeError("boom")
+
+    class _Accepting:
+        def send(self, notification):
+            return True
+
+    sender = AdaptiveNotificationSender(_Exploding(), _Accepting())
+
+    assert sender.send(Notification(title="t", body="b")) is True
+
+
+def test_the_primary_is_used_when_it_accepts():
+    class _Accepting:
+        def send(self, notification):
+            return True
+
+    class _Recording:
+        def __init__(self):
+            self.calls = 0
+
+        def send(self, notification):
+            self.calls += 1
+            return True
+
+    fallback = _Recording()
+    sender = AdaptiveNotificationSender(_Accepting(), fallback)
+
+    assert sender.send(Notification(title="t", body="b")) is True
+    assert fallback.calls == 0
+
+
+def test_the_authorization_request_reaches_the_primary():
+    """Without this the system prompt never appears."""
+
+    class _Primary:
+        def __init__(self):
+            self.asked = False
+
+        def send(self, notification):
+            return True
+
+        def request_authorization(self):
+            self.asked = True
+
+    primary = _Primary()
+    AdaptiveNotificationSender(primary, MacOSNotificationSender()).request_authorization()
+
+    assert primary.asked is True
 
 
 def test_a_failing_notification_never_raises(monkeypatch):

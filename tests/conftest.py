@@ -52,15 +52,54 @@ class FakeMenuItem:
         self.args = args or ()
 
 
+class FakeMenu(list):
+    """Mimics ``rumps.Menu`` closely enough to catch menu bugs.
+
+    The real ``rumps.Menu`` behaves like a dict that *appends* to the
+    underlying ``NSMenu`` on every ``update()``: ``Menu.add`` uses a
+    sentinel key, so the "key already present" guard in
+    ``Menu.__setitem__`` never fires and each item is appended again.
+    ``clear()`` is the only way to empty it.
+
+    A plain list would hide that behaviour, which is exactly how the
+    duplicated dropdown rows shipped in the first place.
+    """
+
+    def update(self, iterable, **kwargs):
+        for item in iterable:
+            self.append(item)
+
+    def clear(self):
+        super().clear()
+
+
 class FakeApp:
-    def __init__(self, name=""):
+    def __init__(self, name="", quit_button="Quit"):
         self.name = name
         self.title = ""
-        self.menu = []
+        self.quit_button = quit_button
+        self._menu = FakeMenu()
         self.ran = False
+        # rumps adds its own default quit row when the app starts. The real
+        # app disables that (``quit_button=None``) so there is exactly one
+        # "Quit MiniMax Quota" row, which this app builds itself.
+        self.default_quit_item = (
+            None if quit_button is None else FakeMenuItem(quit_button)
+        )
+
+    @property
+    def menu(self):
+        return self._menu
+
+    @menu.setter
+    def menu(self, iterable):
+        # rumps' ``App.menu`` setter calls ``Menu.update``, which appends.
+        self._menu.update(iterable)
 
     def run(self):
         self.ran = True
+        if self.default_quit_item is not None:
+            self._menu.update([self.default_quit_item])
 
 
 @pytest.fixture

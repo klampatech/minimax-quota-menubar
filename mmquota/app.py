@@ -58,7 +58,11 @@ class QuotaApp(rumps.App if rumps else object):
 
     def __init__(self, config: Optional[Config] = None) -> None:
         if rumps is not None:
-            super().__init__("MiniMax Quota")
+            # ``quit_button=None`` disables rumps' own "Quit" row: this app
+            # ships its own "Quit MiniMax Quota" item, and rumps adds its
+            # default one *after* the first render, which would leave two
+            # quit rows in the dropdown.
+            super().__init__("MiniMax Quota", quit_button=None)
         self.config = config or Config.load()
         self.tracker = ThresholdTracker(self.config.thresholds)
         self.center = make_center()
@@ -69,6 +73,14 @@ class QuotaApp(rumps.App if rumps else object):
     # ── lifecycle ────────────────────────────────────────────────────────
 
     def run(self) -> None:  # pragma: no cover - macOS only
+        # Ask macOS for notification permission up front. Without this the
+        # system prompt never appears, the modern UserNotifications API
+        # stays unauthorised and every alert has to fall back to
+        # ``osascript`` (visible, but attributed to Script Editor).
+        try:
+            self.center.request_authorization()
+        except Exception:
+            log.warning("could not request notification permission")
         self._refresh()
         self._schedule()
         super().run()
@@ -106,6 +118,14 @@ class QuotaApp(rumps.App if rumps else object):
 
         def _apply() -> None:
             self.title = title
+            # rumps' ``App.menu`` setter *appends* to the underlying NSMenu
+            # rather than replacing it, and ``Menu.add`` keys items by a
+            # sentinel so the "key already exists" guard never fires. Every
+            # poll would therefore leave another full copy of the menu on
+            # screen. Clear the menu first, then rebuild it.
+            existing = getattr(self, "_menu", None)
+            if existing is not None:
+                existing.clear()
             self.menu = menu
 
         self._on_main_thread(_apply)

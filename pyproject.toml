@@ -13,6 +13,11 @@ dependencies = [
     # rumps 0.4.0 is the latest release on PyPI (2022); it has no wheel for
     # recent Pythons, so it builds from source and pulls in pyobjc.
     "rumps>=0.4.0; sys_platform == 'darwin'",
+    # The modern Notification Center API. rumps only wraps the deprecated
+    # NSUserNotification, whose banners macOS drops ("app not found"), so
+    # this framework is what actually delivers a notification attributed to
+    # this app.
+    "pyobjc-framework-UserNotifications>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

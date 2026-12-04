@@ -1,22 +1,36 @@
 """Notifications: formatting, de-duplication and the macOS delivery backends.
 
-Three backends, in order of preference on macOS 26.2:
+What was measured on a real MacBook (macOS 26.2, build 25C56, arm64):
 
-1. :class:`RumpsNotificationSender` — ``NSUserNotification`` via rumps.
-   Deprecated by Apple, but it is the only backend that actually delivers
-   on macOS 26.2: Notification Center records the alert under the app's
-   bundle identifier. It needs no extra dependency beyond rumps itself.
-2. :class:`UserNotificationsSender` — ``UNUserNotificationCenter``, Apple's
-   current API. Broken on macOS 26.2 for an unsigned app (every call fails
-   with ``UNErrorDomain Code=1``), so it is only used when rumps is missing.
-3. :class:`MacOSNotificationSender` — ``terminal-notifier`` or ``osascript``.
-   Last resort: these are attributed to another app and macOS privacy
-   settings can block them.
+* The legacy ``NSUserNotification`` API that ``rumps`` wraps still writes a
+  record into Notification Center's database, but Notification Center then
+  logs ``dropping msg 101 app not found`` and never presents a banner.
+* ``UNUserNotificationCenter`` (the modern API) works, but only once the
+  user has granted permission. Until then every call fails with
+  ``UNErrorDomain Code=1`` and ``usernotificationsd`` logs
+  ``getNotificationSettings not allowed: <bundle id>``.
+* ``osascript -e 'display notification ...'`` **is** presented as a banner
+  (``Delivering ... to [ .alert ]`` / ``Presenting ... as alert``). It is
+  attributed to Script Editor rather than to this app, but it is the only
+  route that reliably puts something on screen.
+
+The default backend is therefore *adaptive*: use the modern API when the app
+is authorised (proper attribution), and fall back to ``osascript``
+otherwise (visible, attributed differently). The fallback is always tried
+last, so a banner shows up either way.
+
+One thing that has to be true on the Mac side, and was the real reason no
+banner ever appeared: **the app bundle's code signature must verify.** A
+bundle that contains a symlink pointing outside itself cannot be sealed
+(``invalid destination for symbolic link in bundle``), and Notification
+Center then drops every alert with ``app not found``. ``tools/build_app.py``
+copies the interpreter in as a regular file and ad-hoc signs the result.
 """
 
 from __future__ import annotations
 
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
@@ -47,75 +61,122 @@ def format_alert(
 
 
 class NotificationSender(Protocol):
-    def send(self, notification: Notification) -> None: ...
+    def send(self, notification: Notification) -> bool: ...
 
 
 class UserNotificationsSender:
     """Delivers notifications through ``UNUserNotificationCenter``.
 
-    Apple's current Notification Center API. **Broken on macOS 26.2 for an
-    unsigned app**: every ``requestAuthorization`` and ``addNotificationRequest``
-    call fails with ``UNErrorDomain Code=1`` and the authorization status
-    stays ``NotDetermined``, so nothing is ever shown. Verified against
-    macOS 26.2 under bundle launch, ad-hoc codesign and launchd.
+    Apple's current Notification Center API. It gives the best result — the
+    banner is attributed to this app — but only once the user has granted
+    permission. Before that, macOS refuses every call with
+    ``UNErrorDomain Code=1``.
 
-    Kept for reference and for future macOS versions where the modern
-    framework works again, but it is not the default backend.
+    The permission status is cached. :meth:`authorization_status` asks macOS
+    and waits briefly for the answer; :meth:`request_authorization` shows
+    the system prompt.
     """
+
+    #: ``UNAuthorizationStatus`` values.
+    NOT_DETERMINED = 0
+    DENIED = 1
+    AUTHORIZED = 2
+    PROVISIONAL = 3
 
     def __init__(self, app_name: str = "MiniMax Quota") -> None:
         self.app_name = app_name
         self._counter = 0
+        self._status: Optional[int] = None
 
-    def send(self, notification: Notification) -> None:
-        try:
-            from UserNotifications import (
-                UNAuthorizationOption,
-                UNAuthorizationStatus,
-                UNMutableNotificationContent,
-                UNNotificationRequest,
-                UNNotificationSound,
-                UNUserNotificationCenter,
-            )
-        except ImportError:
-            return
+    # ── authorisation ───────────────────────────────────────────────────
 
+    @property
+    def authorized(self) -> bool:
+        """True when macOS says this app may post notifications."""
+        return self._status in (self.AUTHORIZED, self.PROVISIONAL)
+
+    def _center(self):
+        from UserNotifications import UNUserNotificationCenter
+
+        return UNUserNotificationCenter.currentNotificationCenter()
+
+    def authorization_status(self, timeout: float = 2.0) -> Optional[int]:
+        """Ask macOS for the permission status and wait for the answer.
+
+        Returns the ``UNAuthorizationStatus`` value, or ``None`` when macOS
+        refused to answer (which it does for an unregistered bundle).
+        """
         try:
-            center = UNUserNotificationCenter.currentNotificationCenter()
+            center = self._center()
         except Exception:
-            # No bundle identifier — not running as a real app.
+            return self._status
+
+        done = threading.Event()
+        answer: dict[str, Optional[int]] = {"status": None}
+
+        def _handler(settings, error=None):
+            if settings is not None:
+                try:
+                    answer["status"] = int(settings.authorizationStatus())
+                except Exception:
+                    answer["status"] = None
+            done.set()
+
+        try:
+            center.getNotificationSettingsWithCompletionHandler_(_handler)
+        except Exception:
+            return self._status
+
+        done.wait(timeout)
+        if answer["status"] is not None:
+            self._status = answer["status"]
+        return self._status
+
+    def request_authorization(self) -> None:
+        """Show the system prompt asking the user to allow notifications.
+
+        The prompt is asynchronous: macOS calls the handler once the user
+        has answered, which may be minutes later. The handler updates the
+        cached status so later polls use the modern API.
+        """
+        try:
+            from UserNotifications import UNAuthorizationOption
+
+            center = self._center()
+        except Exception:
             return
 
-        def _status(settings, error=None):
-            status = settings.authorizationStatus() if settings else 0
-            if status != UNAuthorizationStatus.UNAUTHORizationStatusAuthorized:
-                return
-            content = UNMutableNotificationContent.alloc().init()
-            content.setTitle_(notification.title)
-            content.setBody_(notification.body)
-            if notification.sound:
-                content.setSound_(UNNotificationSound.defaultSound())
-            self._counter += 1
-            identifier = f"{self.app_name}-{self._counter}"
-            request = UNNotificationRequest.requestWithIdentifier_content_trigger_(
-                identifier, content, None
-            )
-            center.addNotificationRequest_withCompletionHandler_(request, None)
+        options = (
+            UNAuthorizationOption.UNAAuthorizationOptionAlert
+            | UNAuthorizationOption.UNAuthorizationOptionSound
+        )
 
-        center.getNotificationSettingsWithCompletionHandler_(_status)
+        def _handler(granted, error=None):
+            if granted:
+                self._status = self.AUTHORIZED
+
+        try:
+            center.requestAuthorizationWithOptions_completionHandler_(
+                options, _handler
+            )
+        except Exception:
+            return
 
 
 class RumpsNotificationSender:
     """Delivers notifications through ``rumps``' native NSUserNotification API.
 
-    Apple deprecated ``NSUserNotification`` but it is still delivered, and
-    it needs no extra dependency beyond rumps itself.
+    Apple deprecated ``NSUserNotification``. On macOS 26.2 the record still
+    lands in Notification Center's database, but Notification Center drops
+    the banner (``dropping msg 101 app not found``), so nothing appears on
+    screen. Kept for older macOS versions and for the record trail; it is
+    deliberately *not* part of the default chain.
     """
 
     def __init__(self, app_name: str = "MiniMax Quota") -> None:
         self.app_name = app_name
 
-    def send(self, notification: Notification) -> None:
+    def send(self, notification: Notification) -> bool:
         import rumps
 
         try:
@@ -125,26 +186,27 @@ class RumpsNotificationSender:
                 notification.body,
                 sound=bool(notification.sound),
             )
+            return True
         except Exception:  # pragma: no cover - macOS only
             # A failed notification must never take the app down.
-            pass
+            return False
 
 
 class MacOSNotificationSender:
     """Fallback delivery: ``terminal-notifier`` if present, else ``osascript``.
 
-    ``osascript`` notifications are attributed to Script Editor and can be
-    silently blocked by macOS privacy settings, so this is the fallback, not
-    the first choice.
+    ``osascript`` notifications are attributed to Script Editor, but macOS
+    actually presents them — verified on macOS 26.2 with
+    ``Presenting ... as alert``.
     """
 
     def __init__(self, app_name: str = "MiniMax Quota") -> None:
         self.app_name = app_name
 
-    def send(self, notification: Notification) -> None:
+    def send(self, notification: Notification) -> bool:
         if self._send_terminal_notifier(notification):
-            return
-        self._send_osascript(notification)
+            return True
+        return self._send_osascript(notification)
 
     def _send_terminal_notifier(self, notification: Notification) -> bool:
         script = _which("terminal-notifier")
@@ -160,25 +222,65 @@ class MacOSNotificationSender:
         if notification.sound:
             cmd += ["-sound", notification.sound]
         try:
-            subprocess.run(cmd, check=False, capture_output=True, timeout=10)
-            return True
+            result = subprocess.run(cmd, check=False, capture_output=True, timeout=10)
+            return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _send_osascript(self, notification: Notification) -> None:
+    def _send_osascript(self, notification: Notification) -> bool:
         body = notification.body.replace("\\", "\\\\").replace('"', '\\"')
         title = notification.title.replace("\\", "\\\\").replace('"', '\\"')
-        script = (
-            f'display notification "{body}" with title "{title}"'
-        )
+        script = f'display notification "{body}" with title "{title}"'
+        if notification.sound:
+            script += f' sound name "{notification.sound}"'
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ["osascript", "-e", script],
                 check=False,
                 capture_output=True,
                 timeout=10,
             )
+            return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
+            return False
+
+
+class AdaptiveNotificationSender:
+    """Tries the primary sender, then the fallback if the primary declines.
+
+    The primary is the modern ``UserNotifications`` framework, which gives
+    the banner this app's name. It declines (returns ``False``) until the
+    user has granted notification permission. The fallback always works.
+    """
+
+    def __init__(self, primary: NotificationSender, fallback: NotificationSender) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    def send(self, notification: Notification) -> bool:
+        try:
+            if self.primary.send(notification):
+                return True
+        except Exception:
+            pass
+        try:
+            return bool(self.fallback.send(notification))
+        except Exception:
+            return False
+
+    def request_authorization(self) -> None:
+        """Ask the primary backend for permission.
+
+        Without this the system prompt never appears, the modern API stays
+        unauthorised forever and every alert has to fall back to
+        ``osascript`` (visible, but attributed to Script Editor).
+        """
+        request = getattr(self.primary, "request_authorization", None)
+        if request is None:
+            return
+        try:
+            request()
+        except Exception:
             pass
 
 
@@ -191,24 +293,21 @@ def _which(program: str) -> Optional[str]:
 def default_sender() -> NotificationSender:
     """Pick the best available notification backend for this machine.
 
-    ``rumps`` comes first: its ``NSUserNotification`` API is deprecated by
-    Apple but it is the only backend that actually delivers on macOS 26.2,
-    and it needs no extra dependency beyond rumps itself. The modern
-    ``UserNotifications`` framework is only used when rumps is unavailable.
+    The modern ``UserNotifications`` framework is preferred because it
+    attributes the banner to this app. The ``osascript`` fallback is always
+    wired up behind it, so a banner appears even before the user has
+    granted permission.
     """
-    try:
-        import rumps  # noqa: F401
-
-        return RumpsNotificationSender()
-    except ImportError:
-        pass
+    fallback = MacOSNotificationSender()
 
     try:
         import UserNotifications  # noqa: F401
 
-        return UserNotificationsSender()
+        primary = UserNotificationsSender()
     except ImportError:
-        return MacOSNotificationSender()
+        return fallback
+
+    return AdaptiveNotificationSender(primary, fallback)
 
 
 class NotificationCenter:
@@ -225,3 +324,16 @@ class NotificationCenter:
         self.sender.send(notification)
         self._last = notification
         return True
+
+    def request_authorization(self) -> None:
+        """Ask macOS to let this app post notifications, if it can.
+
+        Best effort: a failure here must not stop the app from running.
+        """
+        request = getattr(self.sender, "request_authorization", None)
+        if request is None:
+            return
+        try:
+            request()
+        except Exception:
+            pass

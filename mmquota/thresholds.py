@@ -29,6 +29,10 @@ SEVERITY_BANDS: tuple[tuple[float, str], ...] = (
 #: the level re-arms, so a window hovering on a boundary does not re-fire.
 HYSTERESIS_POINTS = 5
 
+#: Sentinel for "this window has never been seen", so that a stored reading
+#: of ``None`` (unlimited) is not mistaken for a missing one.
+_MISSING = object()
+
 
 def classify(percent: Optional[float]) -> str:
     """Return the severity band for a remaining-percent value.
@@ -95,15 +99,38 @@ class ThresholdTracker:
         window: str,
         percent: Optional[float],
     ) -> list[int]:
-        """Feed a new reading and return the levels newly crossed."""
-        key = (label, window)
-        previous = self._previous.get(key)
-        fired = self._fired.setdefault(key, set())
+        """Feed a new reading and return the levels newly crossed.
 
-        crossed = crossed_thresholds(previous, percent, self.thresholds)
+        A level that has already fired is not returned again until it
+        re-arms, which requires the window to recover clearly above it.
+        """
+        key = (label, window)
+        fired = self._fired.setdefault(key, set())
+        previous = self._previous.get(key, _MISSING)
+
+        if previous is _MISSING:
+            # The first sighting of this window. We did not watch it fall,
+            # so we cannot claim a level was crossed — a reading of 5% on
+            # startup is not the same as a drop through 25% and 10%.
+            #
+            # The one exception is a window that is already spent: traffic
+            # on that key is failing right now, so the user needs to know
+            # even if we did not see it happen.
+            baseline = 100.0
+            first_sighting = True
+        else:
+            baseline = previous
+            first_sighting = False
+
+        crossed = crossed_thresholds(baseline, percent, self.thresholds)
+        if first_sighting:
+            crossed = [level for level in crossed if level == 0]
+
+        newly: list[int] = []
         for level in crossed:
             if level not in fired:
                 fired.add(level)
+                newly.append(level)
 
         if percent is not None:
             # Re-arm any level we have climbed clearly back above.
@@ -112,7 +139,7 @@ class ThresholdTracker:
                     fired.discard(level)
 
         self._previous[key] = percent
-        return crossed
+        return newly
 
     def previous(self, label: str, window: str) -> Optional[float]:
         return self._previous.get((label, window))

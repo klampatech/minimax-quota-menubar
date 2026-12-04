@@ -14,8 +14,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import build_app  # noqa: E402
 
 
+def _build(tmp_path, **kwargs):
+    """Build a bundle quickly (no full Python runtime copy)."""
+    return build_app.build(
+        tmp_path,
+        sys.executable,
+        include_stdlib=False,
+        include_site_packages=False,
+        **kwargs,
+    )
+
+
 def test_build_creates_a_bundle_with_the_package_inside(tmp_path):
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     assert bundle.name == "MiniMaxQuota.app"
     assert (bundle / "Contents" / "MacOS" / "MiniMaxQuota").exists()
@@ -24,7 +35,7 @@ def test_build_creates_a_bundle_with_the_package_inside(tmp_path):
 
 
 def test_the_launcher_is_executable(tmp_path):
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     mode = (bundle / "Contents" / "MacOS" / "MiniMaxQuota").stat().st_mode
 
@@ -34,31 +45,43 @@ def test_the_launcher_is_executable(tmp_path):
 
 
 def test_the_launcher_points_pythonpath_at_the_bundled_package(tmp_path):
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     launcher = (bundle / "Contents" / "MacOS" / "MiniMaxQuota").read_text()
 
     assert "PYTHONPATH" in launcher
-    assert "/usr/bin/python3" in launcher
+    assert "$CONTENTS/Resources" in launcher
 
 
-def test_the_interpreter_lives_inside_the_bundle(tmp_path):
-    """Notification Center attributes alerts to the bundle owning the process.
+def test_the_interpreter_is_a_regular_file_inside_the_bundle(tmp_path):
+    """A symlink out of the bundle breaks the code signature.
 
-    If the interpreter is launched from outside the bundle the app loses its
-    bundle identifier and the notification is dropped, so the interpreter has
-    to be symlinked into Contents/MacOS.
+    ``codesign`` then reports ``invalid destination for symbolic link in
+    bundle`` and Notification Center drops every alert with
+    ``dropping msg 101 app not found``. The interpreter has to be copied in
+    as a regular file.
     """
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
-    py_link = bundle / "Contents" / "MacOS" / "py"
+    py = bundle / "Contents" / "MacOS" / "py"
 
-    assert py_link.is_symlink()
-    assert py_link.resolve() == Path("/usr/bin/python3").resolve()
+    assert py.exists()
+    assert not py.is_symlink()
+    assert py.stat().st_size > 0
+
+
+def test_no_symlink_in_the_bundle_points_outside_it(tmp_path):
+    """The whole bundle must be sealable, so no link may escape it."""
+    bundle = _build(tmp_path)
+
+    for path in bundle.rglob("*"):
+        if path.is_symlink():
+            resolved = path.resolve()
+            assert str(resolved).startswith(str(bundle.resolve())), path
 
 
 def test_the_launcher_runs_the_in_bundle_interpreter(tmp_path):
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     launcher = (bundle / "Contents" / "MacOS" / "MiniMaxQuota").read_text()
 
@@ -66,7 +89,7 @@ def test_the_launcher_runs_the_in_bundle_interpreter(tmp_path):
 
 
 def test_the_info_plist_marks_the_app_as_a_menu_bar_only_agent(tmp_path):
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     info = plistlib.loads(
         (bundle / "Contents" / "Info.plist").read_bytes()
@@ -78,17 +101,17 @@ def test_the_info_plist_marks_the_app_as_a_menu_bar_only_agent(tmp_path):
 
 
 def test_rebuilding_replaces_the_old_bundle(tmp_path):
-    first = build_app.build(tmp_path, "/usr/bin/python3")
+    first = _build(tmp_path)
     (first / "Contents" / "Resources" / "stale.txt").write_text("old")
 
-    build_app.build(tmp_path, "/usr/bin/python3")
+    _build(tmp_path)
 
     assert not (first / "Contents" / "Resources" / "stale.txt").exists()
 
 
 def test_launch_agent_starts_at_login(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+    bundle = _build(tmp_path)
 
     plist_path = build_app.write_launch_agent(bundle)
 
@@ -96,3 +119,21 @@ def test_launch_agent_starts_at_login(tmp_path, monkeypatch):
     assert data["RunAtLoad"] is True
     assert data["Label"] == "com.klampatech.minimaxquota"
     assert data["ProgramArguments"][0].endswith("MiniMaxQuota")
+
+
+def test_the_bundle_is_signed_so_notifications_are_delivered(tmp_path, monkeypatch):
+    """The signature is what lets macOS register the app for notifications.
+
+    It has to be part of the build, not a manual step: an unsigned bundle
+    silently drops every alert.
+    """
+    calls = []
+
+    def _fake_run(cmd):
+        calls.append(cmd)
+        return 0, ""
+
+    monkeypatch.setattr(build_app, "_run", _fake_run)
+
+    assert build_app.sign(tmp_path / "MiniMaxQuota.app") is True
+    assert any("codesign" in " ".join(cmd) for cmd in calls)

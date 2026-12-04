@@ -92,21 +92,27 @@ def build_alerts(
                 tracker.update(quota.label, window.name, None)
                 continue
             crossed = tracker.update(quota.label, window.name, window.remaining_percent)
-            for level in crossed:
-                notification = Notification(
-                    title="MiniMax quota alert",
-                    body=format_alert(
-                        quota.label,
-                        window.name,
-                        window.remaining_percent,
-                        f"{level}%",
-                        exhausted=window.exhausted,
-                    ),
-                    sound="Basso" if window.exhausted else None,
-                )
-                alerts.append(notification)
-                if center is not None:
-                    center.notify(notification)
+            if not crossed:
+                continue
+            # One poll can cross several levels at once (a window that
+            # was already low when the app started crosses them all in
+            # the first reading). Announce the most severe one only —
+            # one banner per window per poll, not one per level.
+            level = min(crossed)
+            notification = Notification(
+                title="MiniMax quota alert",
+                body=format_alert(
+                    quota.label,
+                    window.name,
+                    window.remaining_percent,
+                    f"{level}%",
+                    exhausted=window.exhausted,
+                ),
+                sound="Basso" if window.exhausted else None,
+            )
+            alerts.append(notification)
+            if center is not None:
+                center.notify(notification)
     return alerts
 
 

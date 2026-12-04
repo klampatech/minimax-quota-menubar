@@ -47,6 +47,9 @@ def test_crossed_thresholds_reports_recovery_is_not_a_crossing():
 def test_tracker_fires_a_level_once_only():
     tracker = ThresholdTracker(DEFAULT_THRESHOLDS)
 
+    # The first sighting is a baseline, not a crossing.
+    assert tracker.update("bucket-b", "5h interval", 60) == []
+
     fired = tracker.update("bucket-b", "5h interval", 3)
     assert fired == [25, 10, 5]
 
@@ -56,7 +59,9 @@ def test_tracker_fires_a_level_once_only():
 def test_tracker_rearms_a_level_after_recovery_above_hysteresis():
     tracker = ThresholdTracker(DEFAULT_THRESHOLDS)
 
-    tracker.update("bucket-b", "5h interval", 3)
+    tracker.update("bucket-b", "5h interval", 60)
+    assert tracker.update("bucket-b", "5h interval", 3) == [25, 10, 5]
+
     assert tracker.update("bucket-b", "5h interval", 30) == []
 
     assert tracker.update("bucket-b", "5h interval", 20) == [25]
