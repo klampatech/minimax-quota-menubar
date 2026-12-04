@@ -79,6 +79,51 @@ proxy.
 From another machine, use the proxy's Tailscale address
 (`http://100.95.111.112:8789`).
 
+## Notifications on macOS 26.2
+
+Getting a banner to actually appear took some doing. What is measured on a
+real MacBook (macOS 26.2, build 25C56, arm64):
+
+| Backend | Result |
+| --- | --- |
+| `NSUserNotification` (what `rumps` wraps) | Writes a row into Notification Center's database, then the banner is **dropped**: `dropping msg 101 app not found`. Never appears. |
+| `UNUserNotificationCenter` (modern) | Works, and the banner is attributed to **MiniMax Quota**. Requires the user to approve the permission prompt. |
+| `osascript -e 'display notification ...'` | Always presented (`Presenting ... as alert`) — but attributed to **Script Editor**. |
+
+The app uses the modern API when it is authorised and falls back to
+`osascript` otherwise, so *something* always reaches the screen.
+
+Two things have to be true for the modern API to work at all:
+
+1. **The bundle's code signature must verify.** A bundle that contains a
+   symlink pointing outside itself cannot be sealed
+   (`invalid destination for symbolic link in bundle`), and Notification
+   Center then drops every alert with `app not found`. `tools/build_app.py`
+   copies the interpreter, dylib, standard library and dependencies in as
+   regular files and ad-hoc signs the result — `codesign --verify --deep
+   --strict` passes. `install.sh` checks this and fails loudly if it does not.
+2. **The permission prompt has to be requested after the app has launched.**
+   macOS silently ignores an authorization request made before
+   `NSApplication` has finished coming up, so the prompt never appears and
+   the app stays unauthorised forever. The request is deferred by a few
+   seconds for this reason.
+
+The first launch asks for notification permission — approve it and the
+banners carry the app's own name instead of Script Editor's.
+
+### The dropdown does not accumulate
+
+`rumps` replaces the menu by *appending* to the underlying `NSMenu`
+(`App.menu` → `Menu.update`), and it keys items by a sentinel, so the
+"key already exists" guard never fires. Assigning a new menu on every poll
+therefore leaves another full copy of the dropdown on screen — four copies
+after six minutes, in the original report.
+
+The menu is now cleared before it is rebuilt, and `rumps`' own default
+`Quit` row is disabled (`quit_button=None`) so there is exactly one quit
+entry. Regression-tested against the real `rumps` on the Mac: the item
+count stays flat across repeated renders.
+
 ## Alerts
 
 You get a macOS notification each time a window crosses one of these levels:
@@ -110,9 +155,12 @@ cd minimax-quota-menubar
 ./install.sh
 ```
 
-The installer creates a virtualenv, installs `rumps`, writes a config
-template, builds `~/Applications/MiniMaxQuota.app`, and registers a
-launchd agent so it starts at login.
+The installer creates a virtualenv, installs `rumps` and
+`pyobjc-framework-UserNotifications`, writes a config template, builds
+`~/Applications/MiniMaxQuota.app`, and registers a launchd agent so it
+starts at login. It finishes by verifying the bundle's signature and
+taking one live quota reading, so a broken setup is caught at install
+time rather than the first time you open the menu.
 
 The installer prefers [`uv`](https://docs.astral.sh/uv/getting-started/installer/)
 because some macOS Python installs are broken in a way that breaks pip
