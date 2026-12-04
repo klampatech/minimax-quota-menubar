@@ -195,16 +195,23 @@ class UserNotificationsSender:
         cached status so later polls use the modern API.
         """
         try:
-            from UserNotifications import UNAuthorizationOption
+            import UserNotifications as UN
 
             center = self._center()
         except Exception:
             return
 
+        # pyobjc exposes these as plain module-level constants, not as
+        # members of an ``UNAuthorizationOption`` enum class. Importing
+        # ``UNAuthorizationOption`` raises ImportError, which used to be
+        # swallowed here -- so the permission request never happened at all
+        # and the app stayed unauthorised forever.
         options = (
-            UNAuthorizationOption.UNAAuthorizationOptionAlert
-            | UNAuthorizationOption.UNAuthorizationOptionSound
+            getattr(UN, "UNAuthorizationOptionAlert", 0)
+            | getattr(UN, "UNAuthorizationOptionSound", 0)
         )
+        if not options:
+            return
 
         def _handler(granted, error=None):
             if granted:

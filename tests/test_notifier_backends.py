@@ -239,3 +239,43 @@ def test_the_modern_backend_declines_when_not_authorised(monkeypatch):
     sender._center = lambda: _Center()
 
     assert sender.send(Notification(title="t", body="b")) is False
+
+
+def test_requesting_permission_survives_a_framework_that_has_no_enum_class(monkeypatch):
+    """pyobjc has no ``UNAuthorizationOption`` class.
+
+    The constants are module-level. An earlier version imported the enum
+    class, the ImportError was swallowed, and the app never asked for
+    notification permission at all -- so every alert fell back to
+    ``osascript`` and was attributed to Script Editor.
+    """
+    import types
+
+    calls = {}
+
+    class _Center:
+        def requestAuthorizationWithOptions_completionHandler_(self, options, handler):
+            calls["options"] = options
+            calls["handler"] = handler
+
+    fake = types.ModuleType("UserNotifications")
+    fake.UNAuthorizationOptionAlert = 4
+    fake.UNAuthorizationOptionSound = 2
+    fake.UNUserNotificationCenter = types.SimpleNamespace(
+        currentNotificationCenter=lambda: _Center()
+    )
+    monkeypatch.setitem(sys.modules, "UserNotifications", fake)
+
+    sender = UserNotificationsSender()
+    sender.request_authorization()
+
+    assert "options" in calls, "the permission request never reached macOS"
+    assert calls["options"] == 6, "expected Alert (4) | Sound (2)"
+
+
+def test_requesting_permission_survives_a_missing_framework(monkeypatch):
+    """A missing framework must not raise."""
+    monkeypatch.setitem(sys.modules, "UserNotifications", None)
+
+    sender = UserNotificationsSender()
+    sender.request_authorization()  # must not raise
