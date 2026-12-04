@@ -1,0 +1,184 @@
+"""The macOS menu bar app.
+
+Uses ``rumps`` (a thin pyobjc wrapper) for the status item and menu. The
+quota logic all lives in the platform-independent modules, so this file is
+only responsible for drawing the menu and scheduling the poll.
+
+Threading rule: the poll happens on a background timer thread, but every
+touch of AppKit state (the status item title, the menu) is deferred to the
+main thread via ``NSOperationQueue.mainQueue()``. AppKit is not thread safe
+and touching it off the main thread crashes under load.
+
+Run with::
+
+    python3 -m mmquota.app
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+from datetime import datetime, timezone
+from typing import Optional
+
+from .config import Config, ConfigError, SOURCE_PROXY
+from .menu_model import MenuItemSpec, build_menu, status_title
+from .poller import make_center, poll
+from .thresholds import ThresholdTracker
+
+log = logging.getLogger("mmquota.app")
+
+try:
+    import rumps
+except ImportError:  # pragma: no cover - only on non-macOS
+    # Kept importable so the rendering logic can be unit tested on any OS.
+    # ``main()`` refuses to run without it.
+    rumps = None
+
+try:
+    from Foundation import NSOperationQueue
+
+    operation_queue = NSOperationQueue.mainQueue()
+except ImportError:  # pragma: no cover - only on non-macOS
+    operation_queue = None
+
+
+class QuotaApp(rumps.App if rumps else object):
+    """Status item that shows the worst remaining quota and alerts on levels."""
+
+    def __init__(self, config: Optional[Config] = None) -> None:
+        if rumps is not None:
+            super().__init__("MiniMax Quota")
+        self.config = config or Config.load()
+        self.tracker = ThresholdTracker(self.config.thresholds)
+        self.center = make_center()
+        self._timer: Optional[threading.Timer] = None
+        self._last_error: Optional[str] = None
+        self.menu = []
+
+    # ── lifecycle ────────────────────────────────────────────────────────
+
+    def run(self) -> None:  # pragma: no cover - macOS only
+        self._refresh()
+        self._schedule()
+        super().run()
+
+    def _schedule(self) -> None:  # pragma: no cover - macOS only
+        self._timer = threading.Timer(self.config.interval_seconds, self._tick)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _tick(self) -> None:  # pragma: no cover - macOS only
+        try:
+            self._refresh()
+        except Exception:
+            log.exception("refresh failed")
+        finally:
+            self._schedule()
+
+    # ── data ─────────────────────────────────────────────────────────────
+
+    def _refresh(self) -> None:  # pragma: no cover - macOS only
+        """Poll on the calling thread, then render on the main thread."""
+        result = poll(self.config, self.tracker, self.center)
+        self._render(result)
+
+    def _render(self, result) -> None:  # pragma: no cover - macOS only
+        """Apply poll results to the status item — main thread only."""
+        title = status_title(result.status)
+        menu = self._build_menu(result)
+        if result.errors:
+            self._last_error = "; ".join(
+                f"{label}: {message}" for label, message in result.errors.items()
+            )
+        else:
+            self._last_error = None
+
+        def _apply() -> None:
+            self.title = title
+            self.menu = menu
+
+        self._on_main_thread(_apply)
+
+    def _on_main_thread(self, block) -> None:  # pragma: no cover - macOS only
+        """Run ``block`` on the main thread."""
+        if operation_queue is not None:
+            operation_queue.addOperationWithBlock_(block)
+            return
+        block()
+
+    def _build_menu(self, result) -> list:  # pragma: no cover - macOS only
+        specs = build_menu(
+            result.status,
+            result.quotas,
+            result.errors,
+            now=datetime.now(timezone.utc),
+        )
+        items = []
+        for spec in specs:
+            items.append(self._to_item(spec))
+        return items
+
+    def _to_item(self, spec: MenuItemSpec):  # pragma: no cover - macOS only
+        if spec.is_separator:
+            return rumps.separator
+        if spec.kind == "action":
+            return rumps.MenuItem(
+                spec.title,
+                callback=self._on_action,
+                args=(spec.action,),
+            )
+        return rumps.MenuItem(self._item_text(spec), callback=None)
+
+    @staticmethod
+    def _item_text(spec: MenuItemSpec) -> str:  # pragma: no cover - macOS only
+        if spec.subtitle:
+            return f"{spec.title}   ({spec.subtitle})"
+        return spec.title
+
+    # ── actions ──────────────────────────────────────────────────────────
+
+    def _on_action(self, action: str) -> None:  # pragma: no cover - macOS only
+        if action == "refresh":
+            self._refresh()
+        elif action == "quit":
+            rumps.quit_application()
+
+
+def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - macOS only
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if rumps is None:
+        print(
+            "error: rumps is required for the menu bar app.\n"
+            "       install it with: pip3 install rumps",
+            file=sys.stderr,
+        )
+        return 2
+    argv = list(sys.argv[1:] if argv is None else argv)
+    config_path = None
+    if "--config" in argv:
+        index = argv.index("--config")
+        if index + 1 < len(argv):
+            config_path = argv[index + 1]
+
+    try:
+        config = Config.load(config_path)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not config.keys and config.source != SOURCE_PROXY:
+        print(
+            "error: no API keys configured. Set MINIMAX_API_KEY / MINIMAX_API_KEY_2, "
+            "or write ~/.config/minimax-quota/config.json",
+            file=sys.stderr,
+        )
+        return 2
+
+    QuotaApp(config).run()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - macOS only
+    raise SystemExit(main())

@@ -1,0 +1,86 @@
+"""The macOS menu bar app layer, exercised with a stubbed ``rumps``.
+
+This box is Linux, so the real pyobjc-backed ``rumps`` cannot be imported.
+The stub in ``conftest.py`` stands in for it and lets the rendering and
+action wiring be verified here.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from mmquota.config import Config, KeyConfig
+
+
+def _config():
+    return Config(
+        keys=[KeyConfig(label="bucket-a", api_key="sk-test-a")],
+        thresholds=(25, 10, 5, 0),
+        interval_seconds=120,
+    )
+
+
+def test_app_sets_the_menu_bar_title_from_the_worst_window(fake_rumps, stubbed_poll):
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+
+    app._refresh()
+
+    assert app.title == "MM 45%"
+
+
+def test_app_builds_a_menu_with_the_windows(fake_rumps, stubbed_poll):
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+
+    app._refresh()
+
+    titles = [getattr(item, "title", "") for item in app.menu]
+    assert any("bucket-a" in title for title in titles)
+    assert any("5h interval" in title for title in titles)
+
+
+def test_app_menu_contains_refresh_and_quit_actions(fake_rumps, stubbed_poll):
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+
+    app._refresh()
+
+    actions = [
+        item.args[0] for item in app.menu if getattr(item, "callback", None)
+    ]
+    assert "refresh" in actions
+    assert "quit" in actions
+
+
+def test_app_refresh_action_polls_again(fake_rumps, stubbed_poll):
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+    app._refresh()
+
+    stubbed_poll["weekly"] = 12
+    refresh_item = next(
+        item
+        for item in app.menu
+        if getattr(item, "callback", None) and item.args[0] == "refresh"
+    )
+    refresh_item.callback(*refresh_item.args)
+
+    assert app.title == "MM 12%"
+
+
+def test_app_quit_action_calls_quit_application(fake_rumps, stubbed_poll, monkeypatch):
+    quit_calls = []
+    monkeypatch.setattr(fake_rumps, "quit_application", lambda: quit_calls.append(True))
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+    app._refresh()
+
+    quit_item = next(
+        item
+        for item in app.menu
+        if getattr(item, "callback", None) and item.args[0] == "quit"
+    )
+    quit_item.callback(*quit_item.args)
+
+    assert quit_calls == [True]
