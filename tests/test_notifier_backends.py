@@ -279,3 +279,59 @@ def test_requesting_permission_survives_a_missing_framework(monkeypatch):
 
     sender = UserNotificationsSender()
     sender.request_authorization()  # must not raise
+
+
+def test_the_center_reports_whether_notifications_are_allowed():
+    """The app uses this to decide whether to ask again."""
+    from mmquota.notifier import NotificationCenter
+
+    class _Stub:
+        def __init__(self, allowed):
+            self.allowed = allowed
+
+        def is_authorized(self):
+            return self.allowed
+
+        def send(self, notification):
+            return True
+
+    assert NotificationCenter(_Stub(True)).notifications_authorized() is True
+    assert NotificationCenter(_Stub(False)).notifications_authorized() is False
+
+
+def test_a_sender_without_the_concept_counts_as_allowed():
+    """Otherwise the app would ask for permission forever."""
+    from mmquota.notifier import NotificationCenter
+
+    class _Bare:
+        def send(self, notification):
+            return True
+
+    assert NotificationCenter(_Bare()).notifications_authorized() is True
+
+
+def test_the_adaptive_sender_delegates_the_authorisation_check():
+    from mmquota.notifier import AdaptiveNotificationSender
+
+    class _Primary:
+        def __init__(self, allowed):
+            self.allowed = allowed
+
+        def is_authorized(self):
+            return self.allowed
+
+        def send(self, notification):
+            return True
+
+    class _Fallback:
+        def send(self, notification):
+            return True
+
+    assert AdaptiveNotificationSender(_Primary(True), _Fallback()).is_authorized() is True
+    assert AdaptiveNotificationSender(_Primary(False), _Fallback()).is_authorized() is False
+
+
+def test_the_osascript_fallback_always_counts_as_allowed():
+    from mmquota.notifier import MacOSNotificationSender
+
+    assert MacOSNotificationSender().is_authorized() is True

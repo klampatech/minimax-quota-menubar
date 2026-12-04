@@ -132,6 +132,11 @@ class UserNotificationsSender:
             self._status = answer["status"]
         return self._status
 
+    def is_authorized(self) -> bool:
+        """True when macOS says this app may post notifications."""
+        self.authorization_status()
+        return self.authorized
+
     def send(self, notification: Notification) -> bool:
         """Post a banner through the modern Notification Center API.
 
@@ -270,6 +275,10 @@ class MacOSNotificationSender:
             return True
         return self._send_osascript(notification)
 
+    def is_authorized(self) -> bool:
+        """The ``osascript`` fallback always works, so it is always allowed."""
+        return True
+
     def _send_terminal_notifier(self, notification: Notification) -> bool:
         script = _which("terminal-notifier")
         if not script:
@@ -345,6 +354,16 @@ class AdaptiveNotificationSender:
         except Exception:
             pass
 
+    def is_authorized(self) -> bool:
+        """True when the primary backend may post notifications."""
+        check = getattr(self.primary, "is_authorized", None)
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
 
 def _which(program: str) -> Optional[str]:
     from shutil import which
@@ -399,3 +418,17 @@ class NotificationCenter:
             request()
         except Exception:
             pass
+
+    def notifications_authorized(self) -> bool:
+        """True when macOS lets this app post notifications.
+
+        A sender without the concept (a bare stub, say) is treated as
+        allowed so the app does not ask for permission forever.
+        """
+        check = getattr(self.sender, "is_authorized", None)
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception:
+            return True

@@ -109,6 +109,25 @@ class QuotaApp(rumps.App if rumps else object):
         except Exception:
             log.warning("could not request notification permission")
 
+    def _ensure_notification_permission(self) -> None:  # pragma: no cover
+        """Keep asking until macOS says the app is allowed to post.
+
+        macOS shows the permission prompt once per bundle identifier. If
+        the user dismisses it, or never notices it, the app stays
+        unauthorised for good and every banner falls back to ``osascript``.
+        Asking again on every poll brings the prompt back until it is
+        answered.
+
+        The request is cheap and macOS ignores a repeat while a prompt is
+        still on screen, so this is safe to do on every tick.
+        """
+        try:
+            if self.center.notifications_authorized():
+                return
+            self.center.request_authorization()
+        except Exception:
+            log.warning("could not request notification permission")
+
     def _schedule(self) -> None:  # pragma: no cover - macOS only
         self._timer = threading.Timer(self.config.interval_seconds, self._tick)
         self._timer.daemon = True
@@ -119,6 +138,10 @@ class QuotaApp(rumps.App if rumps else object):
             self._refresh()
         except Exception:
             log.exception("refresh failed")
+        try:
+            self._ensure_notification_permission()
+        except Exception:
+            log.warning("could not check notification permission")
         finally:
             self._schedule()
 

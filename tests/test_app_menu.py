@@ -124,3 +124,35 @@ def test_the_app_asks_for_notification_permission_after_launch(fake_rumps, stubb
     timer.join(timeout=5)
 
     assert asked, "the app never asked for notification permission"
+
+
+def test_the_app_asks_for_permission_again_until_it_is_granted(monkeypatch):
+    """macOS shows the prompt once per bundle identifier.
+
+    If the user dismisses it, the app has to ask again on the next poll,
+    otherwise it stays unauthorised for good and every banner falls back
+    to ``osascript``.
+    """
+    from mmquota import app as app_module
+
+    asked = []
+
+    class _Center:
+        def __init__(self, allowed):
+            self.allowed = allowed
+
+        def notifications_authorized(self):
+            return self.allowed
+
+        def request_authorization(self):
+            asked.append(True)
+
+    instance = app_module.QuotaApp.__new__(app_module.QuotaApp)
+
+    instance.center = _Center(False)
+    instance._ensure_notification_permission()
+    assert len(asked) == 1, "an unauthorised app must ask again"
+
+    instance.center = _Center(True)
+    instance._ensure_notification_permission()
+    assert len(asked) == 1, "an authorised app must not keep asking"
