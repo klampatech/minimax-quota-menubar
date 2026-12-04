@@ -135,7 +135,23 @@ if ! "$VENV_PYTHON" -c "import rumps, mmquota" 2>/dev/null; then
     "${PIP_INSTALL[@]}" rumps 2>&1 | tail -5 | sed 's/^/    /'
 fi
 
-"$VENV_PYTHON" -c "import rumps, mmquota; print('    imports OK: rumps + mmquota', mmquota.__version__)"
+# The modern Notification Center framework is what gives the banner this
+# app's name. Without it every alert falls back to osascript, which macOS
+# attributes to Script Editor.
+if ! "$VENV_PYTHON" -c "import UserNotifications" 2>/dev/null; then
+    warn "The UserNotifications framework is missing — installing it"
+    "${PIP_INSTALL[@]}" pyobjc-framework-UserNotifications 2>&1 | tail -5 | sed 's/^/    /'
+fi
+
+"$VENV_PYTHON" -c "
+import mmquota, rumps
+print('    imports OK: mmquota', mmquota.__version__, '+ rumps')
+try:
+    import UserNotifications
+    print('    imports OK: UserNotifications (banners are attributed to this app)')
+except ImportError:
+    print('    WARNING: no UserNotifications — banners will say Script Editor')
+"
 
 # ── 4. config ─────────────────────────────────────────────────────────────
 
