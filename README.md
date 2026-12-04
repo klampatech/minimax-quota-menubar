@@ -114,6 +114,21 @@ The installer creates a virtualenv, installs `rumps`, writes a config
 template, builds `~/Applications/MiniMaxQuota.app`, and registers a
 launchd agent so it starts at login.
 
+The installer prefers [`uv`](https://docs.astral.sh/uv/getting-started/installer/)
+because some macOS Python installs are broken in a way that breaks pip
+itself: a mismatched `libexpat` makes `import plistlib` fail, which empties
+`platform.mac_ver()`, which crashes pip's vendored `truststore`, and
+`python -m venv` then dies at the `ensurepip` step. `uv` ships its own
+interpreter and never calls `ensurepip`, so it sidesteps the whole problem.
+The installer probes the system interpreters first and falls back to `uv`.
+
+To read the quota from a `minimax-key-proxy` instead of polling MiniMax
+directly — so no API keys live on this machine:
+
+```bash
+MINIMAX_PROXY_URL=http://100.95.111.112:8789 ./install.sh --source proxy
+```
+
 Then edit the config:
 
 ```bash
@@ -270,3 +285,18 @@ wrong. Check `curl http://127.0.0.1:8789/v1/keys`.
 via `rumps`, so the notification is attributed to MiniMax Quota. The first
 alert after launch needs the app to be running as a normal GUI app; a
 `launchd` agent without a Dock icon can still post them.
+
+> **On macOS 26.2**, notifications go through the deprecated
+> `NSUserNotification` API (via `rumps`), not Apple's current
+> `UNUserNotificationCenter`. The modern framework fails for an unsigned app:
+> every `requestAuthorization` and `addNotificationRequest` call returns
+> `UNErrorDomain Code=1` and the authorization status stays
+> `NotDetermined`, so nothing is ever shown. The deprecated API still
+> delivers and is attributed to the app's bundle identifier.
+
+> **The interpreter has to live inside the bundle.** Notification Center
+> attributes an alert to the bundle that owns the running process. If the app
+> is launched with an interpreter from outside `MiniMaxQuota.app`, it loses
+> its bundle identifier and alerts are silently dropped. The build symlinks
+> the interpreter to `MiniMaxQuota.app/Contents/MacOS/py` and the launcher
+> runs it from there for exactly this reason.

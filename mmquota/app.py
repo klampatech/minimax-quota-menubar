@@ -4,10 +4,18 @@ Uses ``rumps`` (a thin pyobjc wrapper) for the status item and menu. The
 quota logic all lives in the platform-independent modules, so this file is
 only responsible for drawing the menu and scheduling the poll.
 
+Two rumps API details this file has to respect (rumps 0.4.0):
+
+* ``MenuItem`` takes ``(title, callback, key, icon, dimensions, template)``.
+  There is **no** ``args=`` parameter — a callback receives the menu item
+  itself, so per-item arguments have to be bound with ``functools.partial``.
+* ``rumps.separator`` is a plain ``object()`` sentinel; ``Menu.update``
+  turns it into a real separator. Passing it in the menu list is correct.
+
 Threading rule: the poll happens on a background timer thread, but every
 touch of AppKit state (the status item title, the menu) is deferred to the
-main thread via ``NSOperationQueue.mainQueue()``. AppKit is not thread safe
-and touching it off the main thread crashes under load.
+main thread. AppKit is not thread safe and touching it off the main thread
+crashes under load.
 
 Run with::
 
@@ -16,6 +24,7 @@ Run with::
 
 from __future__ import annotations
 
+import functools
 import logging
 import sys
 import threading
@@ -124,10 +133,10 @@ class QuotaApp(rumps.App if rumps else object):
         if spec.is_separator:
             return rumps.separator
         if spec.kind == "action":
+            # rumps has no args= on MenuItem, so bind the action now.
             return rumps.MenuItem(
                 spec.title,
-                callback=self._on_action,
-                args=(spec.action,),
+                callback=functools.partial(self._on_action, spec.action),
             )
         return rumps.MenuItem(self._item_text(spec), callback=None)
 
@@ -139,7 +148,7 @@ class QuotaApp(rumps.App if rumps else object):
 
     # ── actions ──────────────────────────────────────────────────────────
 
-    def _on_action(self, action: str) -> None:  # pragma: no cover - macOS only
+    def _on_action(self, action: str, sender=None) -> None:  # pragma: no cover
         if action == "refresh":
             self._refresh()
         elif action == "quit":

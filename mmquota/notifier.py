@@ -1,4 +1,18 @@
-"""Notifications: formatting, de-duplication and the macOS delivery backends."""
+"""Notifications: formatting, de-duplication and the macOS delivery backends.
+
+Three backends, in order of preference on macOS 26.2:
+
+1. :class:`RumpsNotificationSender` — ``NSUserNotification`` via rumps.
+   Deprecated by Apple, but it is the only backend that actually delivers
+   on macOS 26.2: Notification Center records the alert under the app's
+   bundle identifier. It needs no extra dependency beyond rumps itself.
+2. :class:`UserNotificationsSender` — ``UNUserNotificationCenter``, Apple's
+   current API. Broken on macOS 26.2 for an unsigned app (every call fails
+   with ``UNErrorDomain Code=1``), so it is only used when rumps is missing.
+3. :class:`MacOSNotificationSender` — ``terminal-notifier`` or ``osascript``.
+   Last resort: these are attributed to another app and macOS privacy
+   settings can block them.
+"""
 
 from __future__ import annotations
 
@@ -36,12 +50,66 @@ class NotificationSender(Protocol):
     def send(self, notification: Notification) -> None: ...
 
 
+class UserNotificationsSender:
+    """Delivers notifications through ``UNUserNotificationCenter``.
+
+    Apple's current Notification Center API. **Broken on macOS 26.2 for an
+    unsigned app**: every ``requestAuthorization`` and ``addNotificationRequest``
+    call fails with ``UNErrorDomain Code=1`` and the authorization status
+    stays ``NotDetermined``, so nothing is ever shown. Verified against
+    macOS 26.2 under bundle launch, ad-hoc codesign and launchd.
+
+    Kept for reference and for future macOS versions where the modern
+    framework works again, but it is not the default backend.
+    """
+
+    def __init__(self, app_name: str = "MiniMax Quota") -> None:
+        self.app_name = app_name
+        self._counter = 0
+
+    def send(self, notification: Notification) -> None:
+        try:
+            from UserNotifications import (
+                UNAuthorizationOption,
+                UNAuthorizationStatus,
+                UNMutableNotificationContent,
+                UNNotificationRequest,
+                UNNotificationSound,
+                UNUserNotificationCenter,
+            )
+        except ImportError:
+            return
+
+        try:
+            center = UNUserNotificationCenter.currentNotificationCenter()
+        except Exception:
+            # No bundle identifier — not running as a real app.
+            return
+
+        def _status(settings, error=None):
+            status = settings.authorizationStatus() if settings else 0
+            if status != UNAuthorizationStatus.UNAUTHORizationStatusAuthorized:
+                return
+            content = UNMutableNotificationContent.alloc().init()
+            content.setTitle_(notification.title)
+            content.setBody_(notification.body)
+            if notification.sound:
+                content.setSound_(UNNotificationSound.defaultSound())
+            self._counter += 1
+            identifier = f"{self.app_name}-{self._counter}"
+            request = UNNotificationRequest.requestWithIdentifier_content_trigger_(
+                identifier, content, None
+            )
+            center.addNotificationRequest_withCompletionHandler_(request, None)
+
+        center.getNotificationSettingsWithCompletionHandler_(_status)
+
+
 class RumpsNotificationSender:
     """Delivers notifications through ``rumps``' native NSUserNotification API.
 
-    This is the best backend on macOS: the notification is attributed to this
-    app (not to Script Editor) and does not need Terminal's automation
-    permission.
+    Apple deprecated ``NSUserNotification`` but it is still delivered, and
+    it needs no extra dependency beyond rumps itself.
     """
 
     def __init__(self, app_name: str = "MiniMax Quota") -> None:
@@ -121,11 +189,24 @@ def _which(program: str) -> Optional[str]:
 
 
 def default_sender() -> NotificationSender:
-    """Pick the best available notification backend for this machine."""
+    """Pick the best available notification backend for this machine.
+
+    ``rumps`` comes first: its ``NSUserNotification`` API is deprecated by
+    Apple but it is the only backend that actually delivers on macOS 26.2,
+    and it needs no extra dependency beyond rumps itself. The modern
+    ``UserNotifications`` framework is only used when rumps is unavailable.
+    """
     try:
         import rumps  # noqa: F401
 
         return RumpsNotificationSender()
+    except ImportError:
+        pass
+
+    try:
+        import UserNotifications  # noqa: F401
+
+        return UserNotificationsSender()
     except ImportError:
         return MacOSNotificationSender()
 

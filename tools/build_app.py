@@ -3,6 +3,12 @@
 Wraps the app in a real ``.app`` bundle so it can be double-clicked from
 Finder and registered as a login item (via ``launchd``).
 
+The bundle has to own the running interpreter, not merely sit next to it:
+Notification Center attributes an alert to the bundle that owns the process,
+so an interpreter launched from outside the bundle produces unattributed
+notifications. To keep the bundle identity the interpreter is symlinked into
+``Contents/MacOS`` as ``py`` and launched from there.
+
 Usage::
 
     python3 tools/build_app.py [--output-dir ~/Applications]
@@ -27,16 +33,39 @@ VERSION = "1.0.0"
 
 LAUNCHER = """#!/bin/bash
 # MiniMax Quota menu bar app launcher.
+#
+# interpreter: __PYTHON__
+#
+# `py` is a symlink to that interpreter, living inside this bundle. It is
+# launched from here on purpose: Notification Center attributes alerts to
+# the bundle that owns the running process, and an interpreter started from
+# outside the bundle loses that identity.
 set -euo pipefail
 
-# The package is bundled next to this launcher.
-HERE="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESOURCES="$(cd "$HERE/../Resources" && pwd)"
-export PYTHONPATH="$RESOURCES${{PYTHONPATH:+:$PYTHONPATH}}"
+export PYTHONPATH="$RESOURCES__SITE_PACKAGES__${PYTHONPATH:+:$PYTHONPATH}"
 
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
-exec "{python}" -m mmquota.app "$@"
+exec "$HERE/py" -m mmquota.app "$@"
 """
+
+
+def _site_packages(python: str) -> str:
+    """Return the site-packages directory of ``python``, or "" if unknown."""
+    code = "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+    try:
+        result = subprocess.run(
+            [python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
 
 
 def build(output_dir: Path, python: str) -> Path:
@@ -48,8 +77,20 @@ def build(output_dir: Path, python: str) -> Path:
     macos_dir.mkdir(parents=True)
     resources_dir.mkdir(parents=True)
 
+    # abspath, not resolve(): the target is usually a venv symlink and we
+    # want to keep the venv, not the base interpreter behind it.
+    python = os.path.abspath(os.path.expanduser(python))
+
+    # The interpreter lives inside the bundle so the app keeps its identity.
+    (macos_dir / "py").symlink_to(python)
+
+    site_packages = _site_packages(python)
     launcher = macos_dir / APP_NAME
-    launcher.write_text(LAUNCHER.format(python=python))
+    launcher.write_text(
+        LAUNCHER
+        .replace("__PYTHON__", python)
+        .replace("__SITE_PACKAGES__", f":{site_packages}" if site_packages else "")
+    )
     launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
     # Copy the package next to the launcher so the app is self-contained.
@@ -78,7 +119,7 @@ def build(output_dir: Path, python: str) -> Path:
     return bundle
 
 
-def write_launch_agent(bundle: Path, label: str = "com.klampatech.minimaxquota") -> Path:
+def write_launch_agent(bundle: Path, label: str = BUNDLE_ID) -> Path:
     """Write a launchd plist that starts the app at login."""
     agents = Path.home() / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)

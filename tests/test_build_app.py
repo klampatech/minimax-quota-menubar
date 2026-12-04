@@ -42,6 +42,29 @@ def test_the_launcher_points_pythonpath_at_the_bundled_package(tmp_path):
     assert "/usr/bin/python3" in launcher
 
 
+def test_the_interpreter_lives_inside_the_bundle(tmp_path):
+    """Notification Center attributes alerts to the bundle owning the process.
+
+    If the interpreter is launched from outside the bundle the app loses its
+    bundle identifier and the notification is dropped, so the interpreter has
+    to be symlinked into Contents/MacOS.
+    """
+    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+
+    py_link = bundle / "Contents" / "MacOS" / "py"
+
+    assert py_link.is_symlink()
+    assert py_link.resolve() == Path("/usr/bin/python3").resolve()
+
+
+def test_the_launcher_runs_the_in_bundle_interpreter(tmp_path):
+    bundle = build_app.build(tmp_path, "/usr/bin/python3")
+
+    launcher = (bundle / "Contents" / "MacOS" / "MiniMaxQuota").read_text()
+
+    assert '"$HERE/py"' in launcher
+
+
 def test_the_info_plist_marks_the_app_as_a_menu_bar_only_agent(tmp_path):
     bundle = build_app.build(tmp_path, "/usr/bin/python3")
 

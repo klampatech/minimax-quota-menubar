@@ -10,7 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    "rumps>=0.5.3; sys_platform == 'darwin'",
+    # rumps 0.4.0 is the latest release on PyPI (2022); it has no wheel for
+    # recent Pythons, so it builds from source and pulls in pyobjc.
+    "rumps>=0.4.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
