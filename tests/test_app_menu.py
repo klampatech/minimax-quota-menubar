@@ -98,3 +98,29 @@ def test_the_menu_is_cleared_before_it_is_rebuilt(fake_rumps, stubbed_poll):
     app._refresh()
 
     assert cleared, "the menu was never cleared before being rebuilt"
+
+
+def test_the_app_asks_for_notification_permission_after_launch(fake_rumps, stubbed_poll):
+    """The prompt has to be requested once the app is actually up.
+
+    Asking before ``NSApplication`` finishes launching is silently ignored
+    by macOS, so the prompt never appears and every alert has to fall back
+    to ``osascript`` (attributed to Script Editor).
+    """
+    app_module = sys.modules["mmquota.app"]
+    app = app_module.QuotaApp(_config())
+
+    asked = []
+
+    class _Center:
+        def notify(self, notification):
+            return True
+
+        def request_authorization(self):
+            asked.append(True)
+
+    app.center = _Center()
+    timer = app._ask_for_notification_permission(delay=0.0)
+    timer.join(timeout=5)
+
+    assert asked, "the app never asked for notification permission"

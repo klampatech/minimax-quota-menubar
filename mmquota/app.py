@@ -38,6 +38,10 @@ from .thresholds import ThresholdTracker
 
 log = logging.getLogger("mmquota.app")
 
+#: Seconds to wait before asking macOS for notification permission. The
+#: request is ignored if ``NSApplication`` has not finished launching.
+PERMISSION_REQUEST_DELAY = 3.0
+
 try:
     import rumps
 except ImportError:  # pragma: no cover - only on non-macOS
@@ -73,17 +77,37 @@ class QuotaApp(rumps.App if rumps else object):
     # ── lifecycle ────────────────────────────────────────────────────────
 
     def run(self) -> None:  # pragma: no cover - macOS only
-        # Ask macOS for notification permission up front. Without this the
-        # system prompt never appears, the modern UserNotifications API
-        # stays unauthorised and every alert has to fall back to
-        # ``osascript`` (visible, but attributed to Script Editor).
+        self._refresh()
+        self._schedule()
+        self._ask_for_notification_permission()
+        super().run()
+
+    def _ask_for_notification_permission(
+        self, delay: float = PERMISSION_REQUEST_DELAY
+    ) -> threading.Timer:  # pragma: no cover
+        """Ask macOS for notification permission, once the app is up.
+
+        Without this the system prompt never appears, the modern
+        UserNotifications API stays unauthorised and every alert has to fall
+        back to ``osascript`` -- visible, but attributed to Script Editor
+        rather than to this app.
+
+        The request is deferred: asking before ``NSApplication`` has
+        finished launching is silently ignored by macOS, so the prompt never
+        shows up. A short timer lets the run loop come up first.
+
+        Returns the timer so callers (and tests) can wait for it.
+        """
+        timer = threading.Timer(delay, self._request_permission)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _request_permission(self) -> None:  # pragma: no cover - macOS only
         try:
             self.center.request_authorization()
         except Exception:
             log.warning("could not request notification permission")
-        self._refresh()
-        self._schedule()
-        super().run()
 
     def _schedule(self) -> None:  # pragma: no cover - macOS only
         self._timer = threading.Timer(self.config.interval_seconds, self._tick)
