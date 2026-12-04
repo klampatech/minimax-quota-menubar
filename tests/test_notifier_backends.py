@@ -2,21 +2,37 @@
 
 Measured on a real MacBook (macOS 26.2, arm64):
 
+* The legacy ``NSUserNotification`` API that ``rumps`` wraps **does**
+  present a banner attributed to this app -- ``Presenting
+  <NotificationRecord app:"com.klampatech.mmquota">`` -- as long as the
+  bundle's code signature verifies. The ``dropping msg 101 app not found``
+  failures that ruled it out earlier came from an unsealed bundle, not
+  from the API being deprecated. It needs no permission prompt, so it is
+  the default backend.
 * The modern ``UserNotifications`` framework delivers banners attributed to
-  this app -- but only once the user has granted permission. Until then
-  every call fails with ``UNErrorDomain Code=1``.
-* The legacy ``NSUserNotification`` API that ``rumps`` wraps writes a record
-  into Notification Center's database and Notification Center then drops the
-  banner (``dropping msg 101 app not found``). It never shows anything, so
-  it is deliberately not part of the default chain.
+  this app too -- but only once the user has granted permission. Until
+  then every call fails with ``UNErrorDomain Code=1``.
 * ``osascript -e 'display notification ...'`` **is** presented
   (``Presenting ... as alert``), attributed to Script Editor. It is the
-  fallback that guarantees something appears on screen.
+  last resort in the chain.
+
+The chain is ``rumps`` -> modern -> ``osascript``. ``rumps.notification``
+returns as soon as the notification is handed to Notification Center, so
+it cannot report whether macOS actually put a banner on screen. The
+fallbacks are therefore reached when the post itself fails -- not when
+macOS merely declines to banner a repeat of an alert it already showed.
+
+These tests must behave the same on a Mac and on a Linux CI box, so they
+control whether ``rumps`` and ``UserNotifications`` are importable
+instead of relying on what happens to be installed. Getting that wrong is
+how a suite can be green on CI and red on the machine the app actually
+runs on.
 """
 
 from __future__ import annotations
 
 import sys
+import types
 
 from mmquota.notifier import (
     AdaptiveNotificationSender,
@@ -33,36 +49,33 @@ def _hide(monkeypatch, name):
     monkeypatch.setitem(sys.modules, name, None)
 
 
-def test_the_modern_framework_is_preferred_when_it_is_available(monkeypatch):
-    monkeypatch.setitem(sys.modules, "UserNotifications", object())
+def _provide(monkeypatch, name):
+    """Make ``import name`` succeed, whatever is installed.
+
+    ``monkeypatch.delitem(sys.modules, name)`` does NOT do this: the
+    module is still findable on the import path, so ``import name`` keeps
+    working. A test that meant to hide ``rumps`` on a Mac therefore did
+    not hide it.
+    """
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+
+def test_the_default_chain_is_rumps_then_modern_then_osascript(monkeypatch):
+    """The whole chain, in order, with every backend importable.
+
+    The legacy backend is first because it is the only one that needs no
+    permission prompt and still carries this app's own attribution.
+    """
+    _provide(monkeypatch, "rumps")
+    _provide(monkeypatch, "UserNotifications")
 
     sender = default_sender()
 
     assert isinstance(sender, AdaptiveNotificationSender)
-    assert isinstance(sender.primary, UserNotificationsSender)
-    assert isinstance(sender.fallback, MacOSNotificationSender)
-
-
-def test_the_osascript_fallback_is_used_when_the_modern_framework_is_missing(
-    monkeypatch,
-):
-    _hide(monkeypatch, "UserNotifications")
-
-    assert isinstance(default_sender(), MacOSNotificationSender)
-
-
-def test_the_deprecated_rumps_backend_is_not_in_the_default_chain(monkeypatch):
-    """``NSUserNotification`` records are dropped by Notification Center.
-
-    It can only produce a database row, never a banner, so it must not be
-    part of the delivery chain.
-    """
-    monkeypatch.setitem(sys.modules, "UserNotifications", object())
-
-    sender = default_sender()
-
-    assert not isinstance(sender.primary, RumpsNotificationSender)
-    assert not isinstance(sender.fallback, RumpsNotificationSender)
+    assert isinstance(sender.primary, RumpsNotificationSender)
+    assert isinstance(sender.fallback, AdaptiveNotificationSender)
+    assert isinstance(sender.fallback.primary, UserNotificationsSender)
+    assert isinstance(sender.fallback.fallback, MacOSNotificationSender)
 
 
 def test_the_fallback_delivers_when_the_modern_framework_declines():
@@ -430,39 +443,111 @@ def test_the_legacy_backend_is_preferred_when_rumps_is_available(monkeypatch):
     presents the banner and attributes it to this app, which is exactly
     what we want -- and it needs no prompt and no user action.
     """
-    import sys
-    import types
-
-    monkeypatch.setitem(sys.modules, "rumps", types.ModuleType("rumps"))
-    monkeypatch.setitem(sys.modules, "UserNotifications", types.ModuleType("UserNotifications"))
-
-    from mmquota.notifier import default_sender
+    _provide(monkeypatch, "rumps")
+    _provide(monkeypatch, "UserNotifications")
 
     sender = default_sender()
+
     assert type(sender.primary).__name__ == "RumpsNotificationSender"
 
 
 def test_the_modern_backend_is_the_fallback_when_rumps_is_missing(monkeypatch):
-    import sys
-    import types
-
-    monkeypatch.delitem(sys.modules, "rumps", raising=False)
-    monkeypatch.setitem(sys.modules, "UserNotifications", types.ModuleType("UserNotifications"))
-
-    from mmquota.notifier import default_sender
+    _hide(monkeypatch, "rumps")
+    _provide(monkeypatch, "UserNotifications")
 
     sender = default_sender()
+
     assert type(sender.primary).__name__ == "UserNotificationsSender"
+    assert type(sender.fallback).__name__ == "MacOSNotificationSender"
 
 
 def test_osascript_is_the_last_resort(monkeypatch):
-    import sys
-    import types
-
-    monkeypatch.delitem(sys.modules, "rumps", raising=False)
-    monkeypatch.delitem(sys.modules, "UserNotifications", raising=False)
-
-    from mmquota.notifier import default_sender
+    _hide(monkeypatch, "rumps")
+    _hide(monkeypatch, "UserNotifications")
 
     sender = default_sender()
+
     assert type(sender).__name__ == "MacOSNotificationSender"
+
+
+def _provisional_notifications(monkeypatch):
+    """A ``UserNotifications`` stub that answers PROVISIONAL, like a Mac does.
+
+    The real app is granted provisional access silently, so the modern
+    backend posts but macOS delivers it quietly -- no banner, no sound.
+    That is why the visible fallback has to fire alongside it.
+    """
+    settings = types.SimpleNamespace(
+        authorizationStatus=lambda: UserNotificationsSender.PROVISIONAL
+    )
+
+    class _Center:
+        def getNotificationSettingsWithCompletionHandler_(self, handler):
+            handler(settings, None)
+
+    module = types.ModuleType("UserNotifications")
+    module.UNUserNotificationCenter = types.SimpleNamespace(
+        currentNotificationCenter=lambda: _Center()
+    )
+    monkeypatch.setitem(sys.modules, "UserNotifications", module)
+    return module
+
+
+def _record_posts(monkeypatch, posted):
+    """Make every backend record that it was asked to post."""
+    monkeypatch.setattr(
+        RumpsNotificationSender,
+        "send",
+        lambda self, notification: posted.append("rumps") or True,
+    )
+    monkeypatch.setattr(
+        UserNotificationsSender,
+        "send",
+        lambda self, notification: posted.append("modern") or True,
+    )
+    monkeypatch.setattr(
+        MacOSNotificationSender,
+        "send",
+        lambda self, notification: posted.append("osascript") or True,
+    )
+
+
+def test_one_alert_is_delivered_once_and_never_twice(monkeypatch):
+    """A double post would show the same alert twice.
+
+    The legacy backend and the ``osascript`` fallback are attributed to
+    different apps, so the user would see a "MiniMax Quota" banner and a
+    "Script Editor" banner for one exhausted quota window.
+    """
+    _provide(monkeypatch, "rumps")
+    _provide(monkeypatch, "UserNotifications")
+
+    posted = []
+    _record_posts(monkeypatch, posted)
+
+    default_sender().send(Notification(title="t", body="b"))
+
+    assert posted == ["rumps"]
+
+
+def test_the_chain_falls_through_when_the_legacy_post_fails(monkeypatch):
+    """The fallbacks are the safety net for a post that does not go out.
+
+    When the legacy backend fails, the modern one posts -- and because a
+    provisional grant is delivered quietly, the visible fallback fires
+    with it.
+    """
+    _provide(monkeypatch, "rumps")
+    _provisional_notifications(monkeypatch)
+
+    posted = []
+    _record_posts(monkeypatch, posted)
+    monkeypatch.setattr(
+        RumpsNotificationSender,
+        "send",
+        lambda self, notification: posted.append("rumps") or False,
+    )
+
+    default_sender().send(Notification(title="t", body="b"))
+
+    assert posted == ["rumps", "modern", "osascript"]
