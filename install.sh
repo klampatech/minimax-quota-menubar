@@ -196,6 +196,17 @@ fi
 
 # ── 5. build the app bundle ───────────────────────────────────────────────
 
+# Stop any running instance *before* rebuilding. The build replaces the
+# bundle on disk, so an app that is still running would be left executing
+# files that no longer exist. And two instances is worse than one broken
+# one: each one puts its own status item in the menu bar, they fight over
+# the same "MM" title, and the dropdown the user sees is whichever
+# instance rendered last. `launchctl bootout` in step 6 only stops the
+# instance the launch agent started -- an app that was opened by hand
+# survives that, which is how a stray instance outlives a reinstall.
+log "Stopping any running instance"
+pkill -f "$APP_DIR/MiniMaxQuota[.]app/Contents/MacOS" 2>/dev/null || true
+
 log "Building the app bundle in $APP_DIR"
 "$VENV_PYTHON" "$REPO_DIR/tools/build_app.py" \
     --output-dir "$APP_DIR" \
@@ -262,4 +273,23 @@ if ! "$VENV_PYTHON" -m mmquota >/dev/null 2>&1; then
     warn "Could not read the quota just now."
     warn "If you just installed, edit $CONFIG_FILE (paste your keys, or set"
     warn "the proxy URL) and the menu bar will recover on the next poll."
+fi
+
+# Exactly one instance may run. Each extra one adds another status item to
+# the menu bar, and the dropdown the user opens is whichever instance
+# rendered last -- which is how the real quota menu was replaced by a
+# stray diagnostic app's placeholder rows.
+if [[ "$LOGIN" -eq 1 ]]; then
+    RUNNING=0
+    for _ in 1 2 3 4 5; do
+        RUNNING="$(pgrep -f "$APP_DIR/MiniMaxQuota[.]app/Contents/MacOS" 2>/dev/null | wc -l | tr -d ' ')"
+        [[ "${RUNNING:-0}" -ge 1 ]] && break
+        sleep 1
+    done
+    if [[ "${RUNNING:-0}" == "1" ]]; then
+        log "One app instance running."
+    else
+        warn "${RUNNING:-0} app instances are running."
+        warn "Each extra instance adds another status item to the menu bar."
+    fi
 fi

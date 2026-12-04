@@ -86,14 +86,15 @@ real MacBook (macOS 26.2, build 25C56, arm64):
 
 | Backend | Result |
 | --- | --- |
-| `NSUserNotification` (what `rumps` wraps) | Writes a row into Notification Center's database, then the banner is **dropped**: `dropping msg 101 app not found`. Never appears. |
-| `UNUserNotificationCenter` (modern) | Works, and the banner is attributed to **MiniMax Quota**. Requires the user to approve the permission prompt. |
+| `NSUserNotification` (what `rumps` wraps) | **Presents a banner attributed to MiniMax Quota** — `Presenting <NotificationRecord app:"com.klampatech.mmquota">` — as long as the bundle's signature verifies. Needs no user permission. |
+| `UNUserNotificationCenter` (modern) | Works, and the banner is attributed to **MiniMax Quota**. Requires the user to approve the permission prompt. A *provisional* grant delivers notifications quietly — no banner, no sound. |
 | `osascript -e 'display notification ...'` | Always presented (`Presenting ... as alert`) — but attributed to **Script Editor**. |
 
-The app uses the modern API when it is authorised and falls back to
-`osascript` otherwise, so *something* always reaches the screen.
+The app tries the `rumps` backend first (no permission needed, and the
+banner carries the app's own name), then the modern API, then `osascript`
+behind that, so *something* always reaches the screen.
 
-Two things have to be true for the modern API to work at all:
+Two things have to be true for the banner to carry this app's name:
 
 1. **The bundle's code signature must verify.** A bundle that contains a
    symlink pointing outside itself cannot be sealed
@@ -108,8 +109,8 @@ Two things have to be true for the modern API to work at all:
    the app stays unauthorised forever. The request is deferred by a few
    seconds for this reason.
 
-The first launch asks for notification permission — approve it and the
-banners carry the app's own name instead of Script Editor's.
+The `rumps` backend needs neither of those, but the app still asks for
+notification permission on first launch so the modern API is available too.
 
 ### The dropdown does not accumulate
 
@@ -161,6 +162,17 @@ The installer creates a virtualenv, installs `rumps` and
 starts at login. It finishes by verifying the bundle's signature and
 taking one live quota reading, so a broken setup is caught at install
 time rather than the first time you open the menu.
+
+It also stops any instance that is already running before it rebuilds, and
+checks afterwards that exactly one instance came back. That matters more
+than it sounds: two instances put two status items in the menu bar, they
+compete for the same `MM` title, and the dropdown you open is whichever
+one rendered last — so a stray copy can silently replace the real quota
+menu with its own.
+
+The launch agent captures the app's output to `~/Library/Logs/MiniMaxQuota.out.log`
+and `~/Library/Logs/MiniMaxQuota.err.log`, so a crash at startup leaves
+something to read instead of vanishing silently.
 
 The installer prefers [`uv`](https://docs.astral.sh/uv/getting-started/installer/)
 because some macOS Python installs are broken in a way that breaks pip
@@ -302,7 +314,7 @@ anywhere.
 python3 -m pytest tests -q
 ```
 
-93 tests covering payload parsing, threshold tracking, the alert flow, menu
+138 tests covering payload parsing, threshold tracking, the alert flow, menu
 rendering, config loading, the proxy source, the app bundle builder and the
 app's action wiring.
 

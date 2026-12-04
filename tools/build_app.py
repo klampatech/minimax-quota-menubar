@@ -246,9 +246,17 @@ def sign(bundle: Path) -> bool:
 
 
 def write_launch_agent(bundle: Path, label: str = LAUNCH_AGENT_LABEL) -> Path:
-    """Write a launchd plist that starts the app at login."""
+    """Write a launchd plist that starts the app at login.
+
+    The app's stdout and stderr are captured under ``~/Library/Logs``.
+    Without them launchd swallows both, so an app that dies at startup
+    leaves no trace anywhere -- it simply stops appearing in the menu bar,
+    and there is nothing to read to find out why.
+    """
     agents = Path.home() / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
+    logs = Path.home() / "Library" / "Logs"
+    logs.mkdir(parents=True, exist_ok=True)
     plist_path = agents / f"{label}.plist"
     plist = {
         "Label": label,
@@ -256,6 +264,8 @@ def write_launch_agent(bundle: Path, label: str = LAUNCH_AGENT_LABEL) -> Path:
         "RunAtLoad": True,
         "KeepAlive": False,
         "ProcessType": "Interactive",
+        "StandardOutPath": str(logs / "MiniMaxQuota.out.log"),
+        "StandardErrorPath": str(logs / "MiniMaxQuota.err.log"),
     }
     with plist_path.open("wb") as handle:
         plistlib.dump(plist, handle)

@@ -1,8 +1,9 @@
 """The macOS menu bar app layer, exercised with a stubbed ``rumps``.
 
-This box is Linux, so the real pyobjc-backed ``rumps`` cannot be imported.
-The stub in ``conftest.py`` stands in for it and lets the rendering and
-action wiring be verified here.
+The stub in ``conftest.py`` stands in for ``rumps`` so the rendering and
+the action wiring can be verified on any platform -- a Linux CI box that
+cannot import pyobjc at all, and a Mac where the real frameworks are
+installed and would otherwise take over.
 """
 
 from __future__ import annotations
