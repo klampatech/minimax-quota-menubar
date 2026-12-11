@@ -2,29 +2,33 @@
 
 What was measured on a real MacBook (macOS 26.2, build 25C56, arm64):
 
-* The legacy ``NSUserNotification`` API that ``rumps`` wraps still writes a
-  record into Notification Center's database, but Notification Center then
-  logs ``dropping msg 101 app not found`` and never presents a banner.
-* ``UNUserNotificationCenter`` (the modern API) works, but only once the
-  user has granted permission. Until then every call fails with
+* The legacy ``NSUserNotification`` API that ``rumps`` wraps **presents a
+  banner attributed to this app** -- ``Presenting <NotificationRecord
+  app:"com.klampatech.mmquota">`` -- as long as the app bundle's code
+  signature verifies. Apple deprecated the API, but on this macOS it still
+  puts a banner on screen.
+* ``UNUserNotificationCenter`` (the modern API) also works, but only once
+  the user has granted permission. Until then every call fails with
   ``UNErrorDomain Code=1`` and ``usernotificationsd`` logs
-  ``getNotificationSettings not allowed: <bundle id>``.
-* ``osascript -e 'display notification ...'`` **is** presented as a banner
-  (``Delivering ... to [ .alert ]`` / ``Presenting ... as alert``). It is
-  attributed to Script Editor rather than to this app, but it is the only
-  route that reliably puts something on screen.
+  ``getNotificationSettings not allowed: <bundle id>``. A *provisional*
+  grant is accepted but delivers notifications quietly -- no banner, no
+  sound -- so it is not enough on its own.
+* ``osascript -e 'display notification ...'`` is presented as a banner too
+  (``Delivering ... to [ .alert ]`` / ``Presenting ... as alert``), but it is
+  attributed to **Script Editor** rather than to this app.
 
-The default backend is therefore *adaptive*: use the modern API when the app
-is authorised (proper attribution), and fall back to ``osascript``
-otherwise (visible, attributed differently). The fallback is always tried
-last, so a banner shows up either way.
+The default backend is therefore *adaptive*: the legacy ``rumps`` path
+first (it needs no permission and carries this app's own name), then the
+modern API, then ``osascript`` behind that, so a banner shows up either way.
 
-One thing that has to be true on the Mac side, and was the real reason no
+The thing that has to be true on the Mac side, and was the real reason no
 banner ever appeared: **the app bundle's code signature must verify.** A
 bundle that contains a symlink pointing outside itself cannot be sealed
 (``invalid destination for symbolic link in bundle``), and Notification
-Center then drops every alert with ``app not found``. ``tools/build_app.py``
-copies the interpreter in as a regular file and ad-hoc signs the result.
+Center then drops every alert with ``dropping msg 101 app not found``.
+That failure looks like a broken notification backend, but it is a broken
+signature. ``tools/build_app.py`` copies the interpreter in as a regular
+file and ad-hoc signs the result.
 """
 
 from __future__ import annotations
@@ -251,11 +255,15 @@ class UserNotificationsSender:
 class RumpsNotificationSender:
     """Delivers notifications through ``rumps``' native NSUserNotification API.
 
-    Apple deprecated ``NSUserNotification``. On macOS 26.2 the record still
-    lands in Notification Center's database, but Notification Center drops
-    the banner (``dropping msg 101 app not found``), so nothing appears on
-    screen. Kept for older macOS versions and for the record trail; it is
-    deliberately *not* part of the default chain.
+    Apple deprecated ``NSUserNotification``, but on macOS 26.2 it still
+    *presents* a banner attributed to this app -- ``Presenting
+    <NotificationRecord app:"com.klampatech.mmquota">`` -- provided the
+    bundle's signature verifies. The ``dropping msg 101 app not found``
+    failures that ruled this backend out came from an unsealed bundle, not
+    from the API being deprecated.
+
+    It needs no user permission, which is what makes it the primary
+    backend in the default chain.
     """
 
     def __init__(self, app_name: str = "MiniMax Quota") -> None:
@@ -337,9 +345,11 @@ class MacOSNotificationSender:
 class AdaptiveNotificationSender:
     """Tries the primary sender, then the fallback if the primary declines.
 
-    The primary is the modern ``UserNotifications`` framework, which gives
-    the banner this app's name. It declines (returns ``False``) until the
-    user has granted notification permission. The fallback always works.
+    The primary is whatever the caller chose -- in the default chain that
+    is the legacy ``rumps`` backend, which needs no permission and carries
+    this app's name. A primary that declines (returns ``False``), or that
+    only holds provisional access, hands the notification to the fallback.
+    The fallback always works.
     """
 
     def __init__(self, primary: NotificationSender, fallback: NotificationSender) -> None:

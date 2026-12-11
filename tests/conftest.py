@@ -102,11 +102,50 @@ class FakeApp:
             self._menu.update([self.default_quit_item])
 
 
+class RecordingSender:
+    """A notification sender that records instead of posting.
+
+    A unit test must never put a banner on the user's screen. The real
+    ``osascript`` fallback would do exactly that -- it is presented
+    ``as alert``, attributed to Script Editor -- and it runs on macOS.
+    """
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, notification):
+        self.sent.append(notification)
+        return True
+
+    def is_authorized(self):
+        return True
+
+
+class FakeOperationQueue:
+    """A stand-in for ``NSOperationQueue.mainQueue()`` that runs the block now.
+
+    The real queue hands the block to the AppKit main thread
+    asynchronously. On a Mac that means every assertion about the rendered
+    menu runs before the render has happened -- the title is still empty
+    and the menu is still the previous one. Running the block inline keeps
+    the tests deterministic and still exercises the ``_on_main_thread``
+    path the app actually uses.
+    """
+
+    @classmethod
+    def mainQueue(cls):
+        return cls()
+
+    def addOperationWithBlock_(self, block):
+        block()
+
+
 @pytest.fixture
 def fake_rumps(monkeypatch):
-    """Install a stub ``rumps`` module and reload the app module against it.
+    """Install stub frameworks and reload the app module against them.
 
-    Lets the menu bar app be tested on a machine without pyobjc.
+    Lets the menu bar app be tested on a machine without pyobjc -- and, on
+    a machine WITH pyobjc, stops the real frameworks from taking over.
     """
     module = types.ModuleType("rumps")
     module.App = FakeApp
@@ -115,11 +154,33 @@ def fake_rumps(monkeypatch):
     module.quit_application = lambda: None
     monkeypatch.setitem(sys.modules, "rumps", module)
 
+    # No real notification framework in a unit test. On a Mac the real
+    # ``UserNotifications`` framework needs a bundle to talk to and aborts
+    # the interpreter without one ("bundleProxyForCurrentProcess is nil"),
+    # which would take the whole test run down instead of failing a test.
+    monkeypatch.setitem(
+        sys.modules, "UserNotifications", types.ModuleType("UserNotifications")
+    )
+
     import importlib
 
     import mmquota.app as app_module
 
     importlib.reload(app_module)
+
+    # ``mmquota.app`` draws the menu on the AppKit main thread through
+    # ``NSOperationQueue``, which dispatches asynchronously. On a Mac the
+    # real Foundation is importable, so the real queue is picked up and
+    # every assertion would run before the render has happened. Swap it
+    # for one that runs the block inline.
+    if app_module.operation_queue is not None:
+        app_module.operation_queue = FakeOperationQueue.mainQueue()
+
+    # Nothing in a unit test may post a real notification.
+    from mmquota.notifier import NotificationCenter
+
+    app_module.make_center = lambda: NotificationCenter(RecordingSender())
+
     return module
 
 

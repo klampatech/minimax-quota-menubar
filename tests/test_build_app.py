@@ -123,6 +123,23 @@ def test_launch_agent_starts_at_login(tmp_path, monkeypatch):
     assert data["ProgramArguments"][0].endswith("MiniMaxQuota")
 
 
+def test_the_launch_agent_captures_the_apps_output(tmp_path, monkeypatch):
+    """A crash at startup has to leave a trace.
+
+    Without these paths launchd swallows stdout and stderr, so the app
+    simply stops showing up in the menu bar and there is nothing at all to
+    read to find out why.
+    """
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    bundle = _build(tmp_path)
+
+    plist_path = build_app.write_launch_agent(bundle)
+
+    data = plistlib.loads(plist_path.read_bytes())
+    assert data["StandardOutPath"].endswith("MiniMaxQuota.out.log")
+    assert data["StandardErrorPath"].endswith("MiniMaxQuota.err.log")
+
+
 def test_the_bundle_is_signed_so_notifications_are_delivered(tmp_path, monkeypatch):
     """The signature is what lets macOS register the app for notifications.
 
